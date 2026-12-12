@@ -22,6 +22,9 @@ __pycache__/
 *.map
 *.uf2
 calc_*.bin
+# Session profiles, locks and recovery copies from explicit --state-dir runs.
+session-v*.double.bin*
+session-v*.float.bin*
 
 # Deliberately promoted, current runnable artifacts.
 !/artifacts/emulator/calc_emulator.exe

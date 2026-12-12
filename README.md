@@ -1,7 +1,15 @@
-# RP2350 Calculator MVP
+# RP2350 Calculator
 
 Portable C++17 calculator core plus a desktop emulator and RP2350 tether build
 for a TI-84 Plus CE-style scientific and graphing calculator.
+
+Development is ongoing toward TI-84 Evo feature coverage. The
+[capability audit](docs/CAPABILITY_AUDIT.md) distinguishes working features,
+partial workflows, and missing capabilities; this is not a claim of full
+feature parity. [Download the current development build](artifacts/development/2026-10-01/calculator-builds.zip)
+for the macOS emulator and RP2350 firmware, or build from source. The
+[artifact notes](artifacts/README.md) give verification details and identify
+the historical Windows and hardware-tested firmware packages.
 
 The portable core renders a fixed 320x240 RGB565 LCD framebuffer and receives
 semantic calculator key events. It contains no SDL, Pico SDK, USB, battery,
@@ -18,8 +26,8 @@ firmware/                  RP2350 USB-tether firmware target
 tests/                     Host-side core and rendering tests
 tools/                     Glyph generation, UF2 conversion, serial viewer
 docs/                      Architecture, keymap, and hardware-port notes
-artifacts/emulator/        Current packaged Windows emulator
-artifacts/firmware/        Current flashable RP2350 tether firmware
+artifacts/emulator/        Historical verified Windows emulator
+artifacts/firmware/        Historical hardware-tested RP2350 tether firmware
 hardware/                  KiCad schematic/PCB source and hardware references
 glyphs.txt                 Editable bitmap glyph source
 calculator_keys.xlsx       Physical keypad layout reference
@@ -64,6 +72,46 @@ ctest --test-dir out/core-build --output-on-failure
 If SDL2 is installed, CMake builds `calc_emulator`. If SDL2 is not found, the
 core library and tests still build.
 
+On macOS with Homebrew:
+
+```sh
+brew install cmake ninja sdl2
+cmake -S . -B out/host -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/opt/homebrew
+cmake --build out/host
+ctest --test-dir out/host --output-on-failure
+./out/host/calc_emulator
+```
+
+The emulator retains all 50 original key rectangles. It supports resizable
+windows, mouse input, full A–Z variable typing, numeric keypad input, and
+layout-aware shifted symbols. F1–F5 match the top row, F6 returns home, Tab
+selects 2ND, and backquote selects ALPHA. See [the keymap](docs/keymap.md) for
+scientific shortcuts and deterministic screenshot/interaction scripts.
+
+`2ND` then `VARS` opens [DISTR](docs/distributions.md), with 17 scalar
+probability commands, argument templates, and help. `2ND` then `MATH` opens
+comparison and Boolean tests for [piecewise expressions](docs/piecewise.md).
+`2ND` then `0` opens the [searchable Catalog](docs/catalog.md), with 75 current
+commands and constants, argument help, and insertion into the active editor.
+It includes the six real [hyperbolic functions](docs/hyperbolic.md), whose
+results are independent of RAD/DEG mode.
+`MATH`, `9:fnInt(` provides [adaptive numerical integration](docs/calculus.md)
+with an optional tolerance and bounded work.
+`MATH`, `8:nDeriv(` provides [numerical derivatives](docs/derivatives.md),
+with automatic refinement or an optional fixed sampling step.
+`MATH`, `6:fMin(` and `7:fMax(` find [local extremum locations](docs/extrema.md),
+with an optional tolerance and finite-bound checks.
+Stored variables include uppercase `E`; lowercase `e` remains Euler's number.
+See [variables and scientific notation](docs/variables.md) for the distinction
+in expressions, numerical commands and saved work.
+The [bitmap font](docs/font.md) has consistent strokes, full uppercase and
+lowercase, and dedicated mathematical symbols. The LCD and SDL keypad share
+it; π, 𝑖 and 𝑒 remain distinct from letters in words.
+`STAT` opens the six-list
+editor, one-variable summaries, and linear regression. Pending work and
+calculator state are saved automatically by the desktop emulator; see
+[session persistence](docs/persistence.md).
+
 Launch the desktop emulator:
 
 ```powershell
@@ -81,11 +129,15 @@ To compare a firmware-style `float` numeric build, configure with:
 The current RP2350 target is a USB-tether test firmware for the Seeed XIAO
 RP2350. Core 0 owns USB transport and host key reception. Core 1 runs the
 portable calculator and renders changed or cursor-blinking screens at up to
-60 Hz. Firmware uses hardware-accelerated `float` math by default and gives the
-calculator core an explicit 16 KiB stack in main SRAM. Stack canaries report the
-measured high-water use in the tether viewer; a 40-level nested-expression and
-graph workload reached about 7.2 KiB, leaving a conservative margin for deeper
-numerical call paths and future firmware additions. The
+60 Hz. New builds default to `double`. Scientific functions use compiler math;
+guarded coprocessor arithmetic accelerates normal values while software
+fallbacks preserve tiny values and special cases. See the
+[firmware math notes](docs/firmware-math.md) for the tested dispatch rules and
+the all-software reference option. `CALC_USE_FLOAT=ON` remains available for
+comparison.
+The calculator has an explicit 16 KiB stack in main SRAM. Stack canaries report
+its high-water use; the earlier July workload reached about 7.2 KiB, but the
+expanded implementation requires fresh on-device stack/latency measurements. The
 transport hashes 16x16 RGB565 tiles, sends only changed tiles, and batches up to
 about 8 KiB of dirty regions per USB write. A full dirty-tile keyframe is sent
 when the viewer connects or requests recovery. Tile hashes replace a second
@@ -95,6 +147,12 @@ common real-valued expressions use a scalar evaluator, and adaptive sampling
 plus cached curve samples reduce smooth-curve work and trace redraws. This keeps
 key handling responsive while large screen updates are in flight and allows
 small cursor/menu changes to update much faster than full-frame USB streaming.
+A mailbox and framebuffer lease keep every transmitted frame internally
+consistent while input continues on the calculator core. Semaphore wakeups
+replace the application's 1 ms polling loops. New configurations default to
+`MinSizeRel` and LTO on portable core sources; SDK linker wrappers remain
+outside LTO. These are compile-verified improvements, pending current-draw
+and responsiveness measurements on connected hardware.
 
 Configure once, if the build directory does not already exist:
 
@@ -119,7 +177,7 @@ the fresh `.bin` manually:
 py tools\bin_to_uf2.py out\firmware-build\calc_tether.bin out\firmware-build\calc_tether.uf2 --family rp2350-arm-s --base 0x10000000 --abs-block 0x10FFFF00
 ```
 
-Flash the promoted current build through BOOTSEL by copying
+Flash the historical hardware-tested build through BOOTSEL by copying
 `artifacts\firmware\calc_tether.uf2` to the RP2350 bootloader drive. A newly
 built `out\firmware-build\calc_tether.uf2` can be used directly before it is
 promoted into `artifacts`.
@@ -162,8 +220,23 @@ Run all host tests:
 ctest --test-dir out/emulator-build --output-on-failure
 ```
 
-`ctest` runs both unit tests and the screenshot-based visual verifier. The
-visual verifier writes deterministic 320x240 LCD screenshots to:
+`ctest` runs numerical, formatting, statistics and runtime regressions, a
+4,000-key interaction stress test, transport tests against the actual firmware
+source with host substitutes, and the guarded math dispatch model. With SDL2
+available it also checks host input and scripted calculator workflows. These
+host tests complement, rather than replace, device testing.
+
+For Clang/GCC sanitizer checks on either numeric build:
+
+```sh
+cmake -S . -B out/sanitize -DCMAKE_BUILD_TYPE=Debug \
+  -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined,float-cast-overflow -fno-omit-frame-pointer"
+cmake --build out/sanitize
+ctest --test-dir out/sanitize --output-on-failure
+```
+
+Add `-DCALC_USE_FLOAT=ON` in a separate build directory for the lower-precision
+comparison. The visual verifier writes deterministic 320x240 LCD screenshots to:
 
 ```powershell
 C:\Documents\calculator\out\emulator-build\visual_screenshots
@@ -175,8 +248,8 @@ history row selection, deep nested equation layout, square roots inside
 exponents, and exponents/square roots inside fractions.
 
 Generated build trees, test executables, screenshots, and local tool installs
-belong under ignored `out/` paths and are not versioned. Only the current,
-verified runnable packages in `artifacts/` are retained; see
+belong under ignored `out/` paths and are not versioned. Historical
+verified runnable packages are retained in `artifacts/`; see
 `artifacts/README.md` for their contents and checksums.
 
 ## Current Behavior
@@ -188,12 +261,36 @@ verified runnable packages in `artifacts/` are retained; see
   calculus/summation helpers, random functions, and exact-looking fraction or
   radical formatting where practical.
 - Math-print style display for fractions, square roots, exponents, store arrow,
-  cursor anchors, and nested equation layout.
+  cursor anchors, and nested equation layout. The n/d key wraps a preceding
+  operand into the numerator and starts the denominator; blank templates still
+  work, including correctly grouped fractions entered after division.
 - Ten `Y=` equations, adaptive graph sampling, axes/grid, pan/zoom, trace,
   points of interest, intersections, extrema, and a value table.
 - Screen state machine for Home, Graph, Y=, Window, Settings, About, Table,
-  Math menus, and Solver.
+  Math menus, Solver, and Statistics.
+- STAT list editor with six 128-value lists, expression-valued entry,
+  replacement/deletion, and safe full-list handling. STAT cycles LISTS,
+  1-VAR, and LINREG. Optional integer frequency lists support up to one million
+  observations without expanding them in memory.
+- One-variable count, mean, sums, sample/population standard deviation and
+  quartiles; paired linear regression, correlation, covariance and summaries.
+  ENTER on regression results explicitly stores the model in Y1. List data is
+  included in saved desktop sessions; named lists, device flash storage, additional regressions,
+  statistical plots, distributions, and inference remain in the audit.
+- Consistent real/complex evaluator paths, scientific precedence, exact
+  nearest-even decimal conversion, and fixed-memory number formatting on both
+  host and firmware. Tests cover numeric boundaries and subnormal statistics.
+- Shared evaluation-work limits stop explosive nested numerical functions
+  with a visible `WORK LIMIT` error. A separate nesting limit protects the
+  embedded stack and reports `STACK`. Failed calculations preserve variables,
+  `Ans`, and random state, and their input remains available for editing.
 - Fixed-size buffers in the calculator runtime.
+- Versioned session save/restore through portable storage hooks. The emulator
+  automatically saves variables, lists, equations, settings, history and pending
+  edits, with atomic file replacement and recovery copies for corrupt files.
+  Automated runs stay isolated unless `--state-dir PATH` opts them in;
+  `--no-state` starts fresh. The RP2350 flash backend is still required.
+  See [session persistence](docs/persistence.md).
 
 ## Design Constraints
 

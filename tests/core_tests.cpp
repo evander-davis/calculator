@@ -1,10 +1,12 @@
 #include "calc/calculator.hpp"
+#include "calc/graph.hpp"
 
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 namespace {
 
@@ -47,7 +49,7 @@ int main() {
     check(result.ok && nearly(result.value, 20.0), "parentheses");
 
     result = calc::evaluate_expression("-2^2", context);
-    check(result.ok && nearly(result.value, 4.0), "unary minus precedence");
+    check(result.ok && nearly(result.value, -4.0), "unary minus precedence");
 
     result = calc::evaluate_expression("sin(pi/2)", context);
     check(result.ok && nearly(result.value, 1.0), "sin pi over 2");
@@ -190,6 +192,25 @@ int main() {
     check(sy == 120 || sy == 119, "graph origin y");
     check(nearly(calc::screen_to_graph_x(window, 0), -10.0), "screen x min");
     check(nearly(calc::screen_to_graph_y(window, 0), 5.0), "screen y max");
+
+    const calc::CalcReal huge = std::numeric_limits<calc::CalcReal>::max() / 4;
+    const calc::GraphWindow huge_window{-huge, huge, -huge, huge};
+    check(calc::graph_to_screen(huge_window, 0, 0, sx, sy) && sx == 160 && sy == 120,
+          "graph mapping normalizes before multiplying at extreme scale");
+    for (int pixel = 0; pixel < calc::kLcdWidth; ++pixel) {
+        const calc::CalcReal x = calc::screen_to_graph_x(huge_window, pixel);
+        check(std::isfinite(x) && calc::graph_to_screen(huge_window, x, 0, sx, sy) && sx == pixel,
+              "extreme graph inverse round trip");
+    }
+    const calc::GraphWindow bad_window{0, std::numeric_limits<calc::CalcReal>::infinity(), -1, 1};
+    sx = 17;
+    sy = 23;
+    check(!calc::graph_to_screen(bad_window, 0, 0, sx, sy) && sx == 17 && sy == 23 &&
+              std::isnan(calc::screen_to_graph_x(bad_window, 0)),
+          "invalid graph bounds leave coordinates unchanged and inverse returns NaN");
+    const calc::CalcReal tiny = std::numeric_limits<calc::CalcReal>::denorm_min();
+    check(calc::graph_axis_value(0, tiny, 0) == 0 && calc::graph_axis_value(0, tiny, 1) == tiny,
+          "smallest graph interval preserves both endpoints");
 
     calc::LayoutDebugInfo layout{};
     check(calc::calc_debug_layout_expression("sqrt(3)", layout) && layout.width > 0 && layout.height >= 14,

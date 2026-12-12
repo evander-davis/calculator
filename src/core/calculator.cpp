@@ -1,10 +1,14 @@
 #include "calc/calculator.hpp"
+#include "calc/graph.hpp"
+#include "calc/statistics.hpp"
+#include "calc/number_format.hpp"
 
 #include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 namespace calc {
 namespace {
@@ -13,7 +17,6 @@ constexpr Color kBlack = 0x0000;
 constexpr Color kWhite = 0xffff;
 constexpr Color kBlue = 0x001f;
 constexpr Color kRed = 0xf800;
-constexpr Color kGreen = 0x07e0;
 constexpr Color kGray = 0xbdf7;
 constexpr Color kLightGray = 0xe71c;
 constexpr int kTextScale = 2;
@@ -26,14 +29,18 @@ constexpr int kInputH = 52;
 constexpr int kMaxYEquations = 10;
 constexpr int kWindowRows = 7;
 constexpr int kWindowNumericRows = 6;
-constexpr int kWindowValueCapacity = 24;
+constexpr int kWindowValueCapacity = kNumberBufferCapacity;
 constexpr int kTableColumns = kMaxYEquations + 1;
 constexpr int kTableVisibleYColumns = 4;
 constexpr int kTableVisibleRows = 12;
 constexpr int kTableManualCapacity = 32;
+constexpr int kStatsEditorX = 66;
+constexpr int kStatsEditorWidth = kLcdWidth - kStatsEditorX - 6;
 constexpr int kMaxTracePoiLabels = 4;
 constexpr int kMathTabCount = 5;
 constexpr int kMathVisibleRows = 12;
+constexpr int kCatalogVisibleRows = 9;
+constexpr int kCatalogQueryCapacity = 17;
 constexpr int kSolverValueRows = 3;
 constexpr int kPlotTop = kTitleH;
 constexpr int kPlotBottom = kLcdHeight - 1;
@@ -46,7 +53,7 @@ constexpr CalcReal real(double value) {
 
 struct HistoryEntry {
     char expression[kExpressionCapacity];
-    char result[32];
+    char result[64];
     bool error;
 };
 
@@ -57,6 +64,31 @@ struct ManualTableEntry {
     int cursor;
     bool used;
 };
+
+struct StatisticsState {
+    NumericList lists[kListCount];
+    int tab;
+    int list;
+    int row;
+    int first_row;
+    int first_list;
+    int selection;
+    int x_list;
+    int y_list;
+    int frequency_list;
+    bool editing;
+    char edit[kExpressionCapacity];
+    int edit_len;
+    int edit_cursor;
+    int edit_scroll;
+    char status[48];
+    bool results;
+    int result_page;
+    OneVarStats one;
+    TwoVarStats two;
+};
+
+enum class MathMenuKind : std::uint8_t { Math, Distribution, Test, Catalog };
 
 struct CalculatorState {
     Platform* platform;
@@ -101,8 +133,12 @@ struct CalculatorState {
     bool fraction_output;
     Screen math_return_screen;
     int math_tab;
+    MathMenuKind math_menu_kind;
     int math_row;
     int math_first_row;
+    char catalog_query[kCatalogQueryCapacity];
+    int catalog_match_count;
+    bool catalog_insert_failed;
     char solver_expr[kExpressionCapacity];
     int solver_len;
     int solver_cursor;
@@ -124,9 +160,15 @@ struct CalculatorState {
     char trace_entry[kWindowValueCapacity];
     int trace_entry_len;
     int trace_entry_cursor;
+    StatisticsState stats;
 };
 
 CalculatorState g{};
+
+std::uint8_t g_session_record[kSessionSnapshotSize]{};
+bool g_session_saved = false;
+bool g_session_incompatible = false;
+PersistenceStatus g_session_status = PersistenceStatus::Unavailable;
 
 constexpr std::int16_t kGraphSampleMissing = 32767;
 constexpr std::int16_t kGraphSampleInvalid = 32766;
@@ -156,6 +198,8 @@ struct MathMenuItem {
     MathMenuAction action;
     const char* text;
     int cursor_delta;
+    const char* help = nullptr;
+    const char* detail = nullptr;
 };
 
 struct MathMenuTab {
@@ -170,13 +214,18 @@ constexpr MathMenuItem kMathItems[] = {
     {'3', "x^3", MathMenuAction::InsertCube, nullptr, 0},
     {'4', "3root(", MathMenuAction::InsertCubeRoot, nullptr, 0},
     {'5', "xroot", MathMenuAction::InsertNthRoot, nullptr, 0},
-    {'6', "fMin(", MathMenuAction::InsertRaw, "fMin(,,,)", -4},
-    {'7', "fMax(", MathMenuAction::InsertRaw, "fMax(,,,)", -4},
-    {'8', "nDeriv(", MathMenuAction::InsertRaw, "nDeriv(,,)", -3},
-    {'9', "fnInt(", MathMenuAction::InsertRaw, "fnInt(,,,)", -4},
+    {'6', "fMin(", MathMenuAction::InsertRaw, "fMin(,,,)", -4,
+     "fMin(expr,var,low,high[,tol])", "Minimum x; optional tol (default 1E-5)"},
+    {'7', "fMax(", MathMenuAction::InsertRaw, "fMax(,,,)", -4,
+     "fMax(expr,var,low,high[,tol])", "Maximum x; optional tol (default 1E-5)"},
+    {'8', "nDeriv(", MathMenuAction::InsertRaw, "nDeriv(,,)", -3,
+     "nDeriv(expr,var,point[,step])", "Auto derivative; optional fixed step"},
+    {'9', "fnInt(", MathMenuAction::InsertRaw, "fnInt(,,,)", -4,
+     "fnInt(expr,var,low,high[,tol])", "Real integral; default tolerance 1E-5"},
     {'0', "sum(", MathMenuAction::InsertRaw, "sum(,,,)", -4},
     {'A', "logBASE(", MathMenuAction::InsertRaw, "logBASE(,)", -2},
-    {'B', "piecewise(", MathMenuAction::InsertRaw, "piecewise(,,,)", -4},
+    {'B', "piecewise(", MathMenuAction::InsertRaw, "piecewise(,,,)", -4,
+     "piecewise(value,test,value,test)", "First true test wins; 2ND MATH tests"},
     {'C', "Numeric Solver...", MathMenuAction::OpenSolver, nullptr, 0},
 };
 
@@ -233,12 +282,210 @@ constexpr MathMenuTab kMathTabs[kMathTabCount] = {
     {"FRAC", kFracItems, static_cast<int>(sizeof(kFracItems) / sizeof(kFracItems[0]))},
 };
 
+constexpr MathMenuItem kContinuousItems[] = {
+    {'1', "normalpdf(", MathMenuAction::InsertRaw, "normalpdf(,0,1)", -5,
+     "normalpdf(x,mean,sd)", "Density; defaults: mean=0, sd=1"},
+    {'2', "normalcdf(", MathMenuAction::InsertRaw, "normalcdf(,,0,1)", -6,
+     "normalcdf(low,high,mean,sd)", "Probability between low and high"},
+    {'3', "invNorm(", MathMenuAction::InsertRaw, "invNorm(,0,1)", -5,
+     "invNorm(area,mean,sd)", "Value with this area to its left"},
+    {'4', "tpdf(", MathMenuAction::InsertRaw, "tpdf(,)", -2,
+     "tpdf(x,df)", "Student t density; df > 0"},
+    {'5', "tcdf(", MathMenuAction::InsertRaw, "tcdf(,,)", -3,
+     "tcdf(low,high,df)", "Student t probability between bounds"},
+    {'6', "invT(", MathMenuAction::InsertRaw, "invT(,)", -2,
+     "invT(area,df)", "Student t value; left-tail area"},
+    {'7', "chi2pdf(", MathMenuAction::InsertRaw, "chi2pdf(,)", -2,
+     "chi2pdf(x,df)", "Chi-square density; df > 0"},
+    {'8', "chi2cdf(", MathMenuAction::InsertRaw, "chi2cdf(,,)", -3,
+     "chi2cdf(low,high,df)", "Chi-square probability between bounds"},
+    {'9', "Fpdf(", MathMenuAction::InsertRaw, "Fpdf(,,)", -3,
+     "Fpdf(x,df1,df2)", "F density; numerator df, denominator df"},
+    {'0', "Fcdf(", MathMenuAction::InsertRaw, "Fcdf(,,,)", -4,
+     "Fcdf(low,high,df1,df2)", "F probability between bounds"},
+};
+
+constexpr MathMenuItem kDiscreteItems[] = {
+    {'1', "binompdf(", MathMenuAction::InsertRaw, "binompdf(,,)", -3,
+     "binompdf(trials,p,k)", "Probability of exactly k successes"},
+    {'2', "binomcdf(", MathMenuAction::InsertRaw, "binomcdf(,,)", -3,
+     "binomcdf(trials,p,k)", "Probability of at most k successes"},
+    {'3', "invBinom(", MathMenuAction::InsertRaw, "invBinom(,,)", -3,
+     "invBinom(area,trials,p)", "Smallest k with CDF at least area"},
+    {'4', "poissonpdf(", MathMenuAction::InsertRaw, "poissonpdf(,)", -2,
+     "poissonpdf(mean,k)", "Probability of exactly k events"},
+    {'5', "poissoncdf(", MathMenuAction::InsertRaw, "poissoncdf(,)", -2,
+     "poissoncdf(mean,k)", "Probability of at most k events"},
+    {'6', "geometpdf(", MathMenuAction::InsertRaw, "geometpdf(,)", -2,
+     "geometpdf(p,k)", "First success on trial k (starts at 1)"},
+    {'7', "geometcdf(", MathMenuAction::InsertRaw, "geometcdf(,)", -2,
+     "geometcdf(p,k)", "First success by trial k"},
+};
+
+constexpr MathMenuTab kDistributionTabs[] = {
+    {"CONTINUOUS", kContinuousItems, static_cast<int>(sizeof(kContinuousItems) / sizeof(kContinuousItems[0]))},
+    {"DISCRETE", kDiscreteItems, static_cast<int>(sizeof(kDiscreteItems) / sizeof(kDiscreteItems[0]))},
+};
+
+constexpr MathMenuItem kTestItems[] = {
+    {'1', "==  equal", MathMenuAction::InsertRaw, "==", 0,
+     "left == right", "Use == to compare; = assigns"},
+    {'2', "!=  not equal", MathMenuAction::InsertRaw, "!=", 0,
+     "left != right", "1 when values differ, else 0"},
+    {'3', ">   greater than", MathMenuAction::InsertRaw, ">", 0,
+     "left > right", "Compare real values; returns 1 or 0"},
+    {'4', ">=  greater or equal", MathMenuAction::InsertRaw, ">=", 0,
+     "left >= right", "Compare real values; returns 1 or 0"},
+    {'5', "<   less than", MathMenuAction::InsertRaw, "<", 0,
+     "left < right", "Compare real values; returns 1 or 0"},
+    {'6', "<=  less or equal", MathMenuAction::InsertRaw, "<=", 0,
+     "left <= right", "Compare real values; returns 1 or 0"},
+};
+
+constexpr MathMenuItem kLogicItems[] = {
+    {'1', "and", MathMenuAction::InsertRaw, " and ", 0,
+     "test1 and test2", "Both run; true if both are nonzero"},
+    {'2', "or", MathMenuAction::InsertRaw, " or ", 0,
+     "test1 or test2", "Both run; true if either is nonzero"},
+    {'3', "xor", MathMenuAction::InsertRaw, " xor ", 0,
+     "test1 xor test2", "Both run; true if exactly one is true"},
+    {'4', "not(", MathMenuAction::InsertFunction, "not(", 0,
+     "not(test)", "True when test is zero; else false"},
+};
+
+constexpr MathMenuTab kTestTabs[] = {
+    {"TEST", kTestItems, static_cast<int>(sizeof(kTestItems) / sizeof(kTestItems[0]))},
+    {"LOGIC", kLogicItems, static_cast<int>(sizeof(kLogicItems) / sizeof(kLogicItems[0]))},
+};
+
+// Catalog entries share the existing menu templates. Key-only functions,
+// constants and Catalog-only functions need additional items.
+constexpr MathMenuItem kCatalogKeyItems[] = {
+    {'\0', "acos(", MathMenuAction::InsertFunction, "acos(", 0},
+    {'\0', "asin(", MathMenuAction::InsertFunction, "asin(", 0},
+    {'\0', "atan(", MathMenuAction::InsertFunction, "atan(", 0},
+    {'\0', "Ans", MathMenuAction::InsertRaw, "Ans", 0},
+    {'\0', "cos(", MathMenuAction::InsertFunction, "cos(", 0},
+    {'\0', "e", MathMenuAction::InsertRaw, "e", 0},
+    {'\0', "i", MathMenuAction::InsertRaw, "i", 0},
+    {'\0', "ln(", MathMenuAction::InsertFunction, "ln(", 0},
+    {'\0', "log(", MathMenuAction::InsertFunction, "log(", 0},
+    {'\0', "pi", MathMenuAction::InsertRaw, "pi", 0},
+    {'\0', "sin(", MathMenuAction::InsertFunction, "sin(", 0},
+    {'\0', "sqrt(", MathMenuAction::InsertFunction, "sqrt(", 0},
+    {'\0', "tan(", MathMenuAction::InsertFunction, "tan(", 0},
+    {'\0', "sinh(", MathMenuAction::InsertFunction, "sinh(", 0},
+    {'\0', "cosh(", MathMenuAction::InsertFunction, "cosh(", 0},
+    {'\0', "tanh(", MathMenuAction::InsertFunction, "tanh(", 0},
+    {'\0', "asinh(", MathMenuAction::InsertFunction, "asinh(", 0},
+    {'\0', "acosh(", MathMenuAction::InsertFunction, "acosh(", 0},
+    {'\0', "atanh(", MathMenuAction::InsertFunction, "atanh(", 0},
+};
+
+struct CatalogEntry {
+    const char* name;
+    const MathMenuItem* item;
+    const char* help = nullptr;
+    const char* detail = nullptr;
+};
+
+// Alphabetical named entries, followed by symbols. Parser aliases and menu
+// placeholders are omitted; randIntNoRep needs a list value before it can
+// honestly be offered here. This table is constant data, never runtime-built.
+constexpr CatalogEntry kCatalog[] = {
+    {"abs(", &kNumItems[0], "abs(value)", "Absolute value or complex magnitude"},
+    {"acos(", &kCatalogKeyItems[0], "acos(value)", "Inverse cosine; uses RAD/DEG mode"},
+    {"acosh(", &kCatalogKeyItems[17], "acosh(value)", "Real value >= 1; same in RAD and DEG"},
+    {"and", &kLogicItems[0]},
+    {"angle(", &kCmplxItems[3], "angle(value)", "Complex argument; uses RAD/DEG mode"},
+    {"Ans", &kCatalogKeyItems[3], "Ans", "The previous successful answer"},
+    {"asin(", &kCatalogKeyItems[1], "asin(value)", "Inverse sine; uses RAD/DEG mode"},
+    {"asinh(", &kCatalogKeyItems[16], "asinh(value)", "Any real value; same in RAD and DEG"},
+    {"atan(", &kCatalogKeyItems[2], "atan(value)", "Inverse tangent; uses RAD/DEG mode"},
+    {"atanh(", &kCatalogKeyItems[18], "atanh(value)", "Real -1 < value < 1; RAD/DEG unchanged"},
+    {"binomcdf(", &kDiscreteItems[1]},
+    {"binompdf(", &kDiscreteItems[0]},
+    {"chi2cdf(", &kContinuousItems[7]},
+    {"chi2pdf(", &kContinuousItems[6]},
+    {"conj(", &kCmplxItems[0], "conj(value)", "Complex conjugate"},
+    {"cos(", &kCatalogKeyItems[4], "cos(value)", "Cosine; uses RAD/DEG mode"},
+    {"cosh(", &kCatalogKeyItems[14], "cosh(value)", "Real hyperbolic cosine; RAD/DEG same"},
+    {"e", &kCatalogKeyItems[5], "e", "Euler constant; capital E is a variable"},
+    {"Fcdf(", &kContinuousItems[9]},
+    {"fMax(", &kMathItems[6]},
+    {"fMin(", &kMathItems[5]},
+    {"fnInt(", &kMathItems[8]},
+    {"fPart(", &kNumItems[3], "fPart(value)", "Fractional part; keeps the sign"},
+    {"Fpdf(", &kContinuousItems[8]},
+    {"gcd(", &kNumItems[8], "gcd(a,b)", "Greatest common divisor of integers"},
+    {"geometcdf(", &kDiscreteItems[6]},
+    {"geometpdf(", &kDiscreteItems[5]},
+    {"i", &kCatalogKeyItems[6], "i", "Imaginary unit (capital I is variable)"},
+    {"imag(", &kCmplxItems[2], "imag(value)", "Imaginary part of a complex value"},
+    {"int(", &kNumItems[4], "int(value)", "Round down to an integer"},
+    {"invBinom(", &kDiscreteItems[2]},
+    {"invNorm(", &kContinuousItems[2]},
+    {"invT(", &kContinuousItems[5]},
+    {"iPart(", &kNumItems[2], "iPart(value)", "Integer part; truncates toward zero"},
+    {"lcm(", &kNumItems[7], "lcm(a,b)", "Least common multiple of integers"},
+    {"ln(", &kCatalogKeyItems[7], "ln(value)", "Natural logarithm"},
+    {"log(", &kCatalogKeyItems[8], "log(value)", "Base-10 logarithm"},
+    {"logBASE(", &kMathItems[10], "logBASE(value,base)", "Logarithm in the given base"},
+    {"max(", &kNumItems[6], "max(value1,value2,...)", "Largest of the real scalar arguments"},
+    {"min(", &kNumItems[5], "min(value1,value2,...)", "Smallest of the real scalar arguments"},
+    {"nCr(", &kPrbItems[2], "nCr(n,r)", "Combinations; integer 0 <= r <= n"},
+    {"nDeriv(", &kMathItems[7]},
+    {"normalcdf(", &kContinuousItems[1]},
+    {"normalpdf(", &kContinuousItems[0]},
+    {"not(", &kLogicItems[3]},
+    {"nPr(", &kPrbItems[1], "nPr(n,r)", "Permutations; integer 0 <= r <= n"},
+    {"or", &kLogicItems[1]},
+    {"pi", &kCatalogKeyItems[9], "pi", "Circle constant"},
+    {"piecewise(", &kMathItems[11], "piecewise(value,test,...,default)", "1-5 value/test pairs; optional default"},
+    {"poissoncdf(", &kDiscreteItems[4]},
+    {"poissonpdf(", &kDiscreteItems[3]},
+    {"rand", &kPrbItems[0], "rand", "One uniform random value: 0 <= x < 1"},
+    {"randBin(", &kPrbItems[6], "randBin(trials,p)", "One binomial random count"},
+    {"randInt(", &kPrbItems[4], "randInt(low,high)", "One random integer; inclusive bounds"},
+    {"randNorm(", &kPrbItems[5], "randNorm(mean,sd)", "One normal random value; sd >= 0"},
+    {"real(", &kCmplxItems[1], "real(value)", "Real part of a complex value"},
+    {"remainder(", &kNumItems[9], "remainder(integer,divisor)", "Integer remainder; sign of dividend"},
+    {"root(", &kMathItems[4], "root(index)(value)", "Nth root; enter index then radicand"},
+    {"round(", &kNumItems[1], "round(value,digits)", "Optional digits from -9 to 9; default 0"},
+    {"sin(", &kCatalogKeyItems[10], "sin(value)", "Sine; uses RAD/DEG mode"},
+    {"sinh(", &kCatalogKeyItems[13], "sinh(value)", "Real hyperbolic sine; RAD/DEG unchanged"},
+    {"sqrt(", &kCatalogKeyItems[11], "sqrt(value)", "Square root; complex values supported"},
+    {"sum(", &kMathItems[9], "sum(expr,var,low,high)", "Sum over inclusive integer bounds"},
+    {"tan(", &kCatalogKeyItems[12], "tan(value)", "Tangent; uses RAD/DEG mode"},
+    {"tanh(", &kCatalogKeyItems[15], "tanh(value)", "Real hyperbolic tangent; RAD/DEG same"},
+    {"tcdf(", &kContinuousItems[4]},
+    {"tpdf(", &kContinuousItems[3]},
+    {"xor", &kLogicItems[2]},
+    {"! factorial", &kPrbItems[3], "value!", "Factorial of a nonnegative integer"},
+    {"== equal", &kTestItems[0]},
+    {"!= not equal", &kTestItems[1]},
+    {"> greater than", &kTestItems[2]},
+    {">= greater or equal", &kTestItems[3]},
+    {"< less than", &kTestItems[4]},
+    {"<= less or equal", &kTestItems[5]},
+};
+constexpr int kCatalogCount = static_cast<int>(sizeof(kCatalog) / sizeof(kCatalog[0]));
+static_assert(kCatalogCount <= 256, "Catalog indices must fit in one byte");
+std::uint8_t g_catalog_matches[kCatalogCount]{};
+
 struct AtomicRenderPrefix {
     const char* source;
     const char* label;
 };
 
 constexpr AtomicRenderPrefix kAtomicRenderPrefixes[] = {
+    {"sinh(", "SINH("},
+    {"cosh(", "COSH("},
+    {"tanh(", "TANH("},
+    {"asinh(", "ASINH("},
+    {"acosh(", "ACOSH("},
+    {"atanh(", "ATANH("},
+    {"not(", "NOT("},
     {"abs(", "ABS("},
     {"round(", "ROUND("},
     {"iPart(", "IPART("},
@@ -308,52 +555,6 @@ void append_string(char* dst, std::size_t dst_size, std::size_t& pos, const char
     }
 }
 
-void append_uint(char* dst, std::size_t dst_size, std::size_t& pos, unsigned int value) {
-    char reversed[10]{};
-    int count = 0;
-    do {
-        reversed[count++] = static_cast<char>('0' + (value % 10u));
-        value /= 10u;
-    } while (value != 0u && count < static_cast<int>(sizeof(reversed)));
-
-    for (int i = count - 1; i >= 0; --i) {
-        append_char(dst, dst_size, pos, reversed[i]);
-    }
-}
-
-void append_fixed_abs(char* dst, std::size_t dst_size, std::size_t& pos, CalcReal value, int decimals) {
-    if (value < 0.0) {
-        value = -value;
-    }
-    unsigned int whole = static_cast<unsigned int>(value);
-    append_uint(dst, dst_size, pos, whole);
-    if (decimals <= 0) {
-        return;
-    }
-
-    CalcReal fraction = value - static_cast<CalcReal>(whole);
-    char digits[8]{};
-    int used = decimals > static_cast<int>(sizeof(digits)) ? static_cast<int>(sizeof(digits)) : decimals;
-    for (int i = 0; i < used; ++i) {
-        fraction *= 10.0;
-        const int digit = static_cast<int>(fraction);
-        digits[i] = static_cast<char>('0' + digit);
-        fraction -= static_cast<CalcReal>(digit);
-    }
-
-    while (used > 0 && digits[used - 1] == '0') {
-        --used;
-    }
-    if (used == 0) {
-        return;
-    }
-
-    append_char(dst, dst_size, pos, '.');
-    for (int i = 0; i < used; ++i) {
-        append_char(dst, dst_size, pos, digits[i]);
-    }
-}
-
 char key_letter(Key key) {
     if (key >= Key::LetterA && key <= Key::LetterZ) {
         return static_cast<char>('A' + static_cast<int>(key) - static_cast<int>(Key::LetterA));
@@ -370,12 +571,12 @@ void clear_history_selection() {
     g.history_first_entry = 0;
 }
 
-bool insert_text(char* buffer, int& len, int& cursor, const char* text) {
+bool insert_text(char* buffer, int& len, int& cursor, const char* text, int capacity = kExpressionCapacity) {
     if (text == nullptr) {
         return false;
     }
     const int add = static_cast<int>(std::strlen(text));
-    if (add <= 0 || len + add >= kExpressionCapacity) {
+    if (add <= 0 || len + add >= capacity || cursor < 0 || cursor > len) {
         return false;
     }
     for (int i = len; i >= cursor; --i) {
@@ -411,6 +612,63 @@ char display_char(char ch) {
 bool atomic_text_at(const char* text, int pos, int end, const char* token) {
     const int len = static_cast<int>(std::strlen(token));
     return pos >= 0 && pos + len <= end && std::strncmp(text + pos, token, len) == 0;
+}
+
+bool scientific_exponent_at(const char* text, int pos, int end) {
+    // Match the numeric token boundaries used by parse_number. A second e in
+    // 1e2e3 is Euler's constant, not another exponent on the same number.
+    for (int cursor = 0; cursor <= pos && cursor < end;) {
+        if (std::isalpha(static_cast<unsigned char>(text[cursor]))) {
+            do { ++cursor; }
+            while (cursor < end && std::isalpha(static_cast<unsigned char>(text[cursor])));
+        } else if (std::isdigit(static_cast<unsigned char>(text[cursor])) || text[cursor] == '.') {
+            bool saw_digit = false;
+            bool saw_point = false;
+            while (cursor < end && (std::isdigit(static_cast<unsigned char>(text[cursor])) ||
+                                    (!saw_point && text[cursor] == '.'))) {
+                if (text[cursor] == '.') saw_point = true;
+                else saw_digit = true;
+                ++cursor;
+            }
+            if (saw_digit && cursor < end && (text[cursor] == 'e' || text[cursor] == 'E')) {
+                const int exponent = cursor;
+                int digits = cursor + 1;
+                if (digits < end && (text[digits] == '+' || text[digits] == '-')) ++digits;
+                if (digits < end && std::isdigit(static_cast<unsigned char>(text[digits]))) {
+                    if (exponent == pos) return true;
+                    do { ++digits; }
+                    while (digits < end && std::isdigit(static_cast<unsigned char>(text[digits])));
+                    cursor = digits;
+                }
+            }
+        } else {
+            ++cursor;
+        }
+    }
+    return false;
+}
+
+// Keep saved/evaluated expressions in ASCII. Only complete mathematical
+// constants acquire dedicated glyphs; letters inside words stay ordinary text.
+const char* constant_label_at(const char* text, int pos, int end, int& source_end) {
+    source_end = pos;
+    if (pos < 0 || pos >= end ||
+        (pos > 0 && std::isalpha(static_cast<unsigned char>(text[pos - 1])))) return nullptr;
+    if (pos + 2 <= end && (text[pos] == 'p' || text[pos] == 'P') &&
+        (text[pos + 1] == 'i' || text[pos + 1] == 'I') &&
+        (pos + 2 == end || !std::isalpha(static_cast<unsigned char>(text[pos + 2])))) {
+        source_end = pos + 2;
+        return u8"\u03c0";
+    }
+    if (pos + 1 < end && std::isalpha(static_cast<unsigned char>(text[pos + 1]))) return nullptr;
+    if (text[pos] == 'i') { source_end = pos + 1; return u8"\U0001d456"; }
+    if (text[pos] == 'e') {
+        // A complete scientific exponent remains an ordinary numeric marker.
+        if (scientific_exponent_at(text, pos, end)) return nullptr;
+        source_end = pos + 1;
+        return u8"\U0001d452";
+    }
+    return nullptr;
 }
 
 void delete_range(char* buffer, int& len, int pos, int count) {
@@ -586,6 +844,11 @@ bool insert_close_paren_auto(char* buffer, int& len, int& cursor) {
 }
 
 bool insert_function_open_auto(char* buffer, int& len, int& cursor, const char* text) {
+    // A function prefix and its closing placeholder form one edit. Reserve
+    // both before touching a full editor, preserving its insertion point.
+    if (text == nullptr || len + static_cast<int>(std::strlen(text)) + 1 >= kExpressionCapacity) {
+        return false;
+    }
     if (!insert_text(buffer, len, cursor, text)) {
         return false;
     }
@@ -644,9 +907,76 @@ void insert_base_power(char* buffer, int& len, int& cursor, const char* base) {
     insert_power_template(buffer, len, cursor);
 }
 
+int fraction_operand_start(const char* buffer, int end) {
+    int last = end - 1;
+    while (last >= 0 && std::isspace(static_cast<unsigned char>(buffer[last]))) --last;
+    if (last < 0 || (!std::isalnum(static_cast<unsigned char>(buffer[last])) &&
+        buffer[last] != '.' && buffer[last] != '!' && !is_close_paren(buffer[last]))) {
+        return -1;
+    }
+    int depth = 0;
+    int start = last;
+    for (int i = last; i >= 0; --i) {
+        const char ch = buffer[i];
+        if (is_close_paren(ch)) {
+            ++depth;
+        } else if (is_open_paren(ch)) {
+            if (depth == 0) break;
+            --depth;
+        } else if (depth == 0) {
+            if (ch == '+' || ch == '-') {
+                int previous = i - 1;
+                while (previous >= 0 && std::isspace(static_cast<unsigned char>(buffer[previous]))) --previous;
+                const bool unary = previous < 0 || is_open_paren(buffer[previous]) ||
+                    std::strchr("+-*/^,=<>", buffer[previous]) != nullptr;
+                // The sign in a numeric exponent belongs to its literal.
+                // e-3 (Euler's constant minus 3) is still a binary subtraction.
+                int mantissa = i - 2;
+                bool exponent_sign = i >= 2 && (buffer[i - 1] == 'e' || buffer[i - 1] == 'E');
+                bool mantissa_digit = false;
+                while (exponent_sign && mantissa >= 0 &&
+                       (std::isdigit(static_cast<unsigned char>(buffer[mantissa])) || buffer[mantissa] == '.')) {
+                    mantissa_digit = mantissa_digit || std::isdigit(static_cast<unsigned char>(buffer[mantissa]));
+                    --mantissa;
+                }
+                exponent_sign = exponent_sign && mantissa_digit;
+                if (!unary && !exponent_sign) break;
+            } else if (ch != '/' && ch != '^' && ch != '!' && ch != '.' &&
+                       !std::isalnum(static_cast<unsigned char>(ch)) &&
+                       !std::isspace(static_cast<unsigned char>(ch))) {
+                break;
+            }
+        }
+        start = i;
+    }
+    if (depth != 0) return -1;
+    while (start < end && std::isspace(static_cast<unsigned char>(buffer[start]))) ++start;
+    return start;
+}
+
 void insert_fraction(char* buffer, int& len, int& cursor) {
-    if (insert_text(buffer, len, cursor, "()/()")) {
-        cursor -= 4;
+    if (len < 0 || len >= kExpressionCapacity || cursor < 0 || cursor > len) return;
+    const int start = fraction_operand_start(buffer, cursor);
+    int previous = cursor - 1;
+    while (previous >= 0 && std::isspace(static_cast<unsigned char>(buffer[previous]))) --previous;
+    // A blank fraction following / is its entire divisor. Parenthesize the
+    // fraction so its visual grouping also matches evaluator precedence.
+    const bool grouped_blank = start < 0 && previous >= 0 && buffer[previous] == '/';
+    const int added = grouped_blank ? 7 : 5;
+    // Check the entire edit first, leaving even a full editor and its cursor
+    // unchanged on failure. A preceding division chain stays in the numerator.
+    if (len + added >= kExpressionCapacity) return;
+    if (start >= 0) {
+        std::memmove(buffer + cursor + 5, buffer + cursor, static_cast<std::size_t>(len - cursor + 1));
+        std::memmove(buffer + start + 1, buffer + start, static_cast<std::size_t>(cursor - start));
+        buffer[start] = '(';
+        std::memcpy(buffer + cursor + 1, ")/()", 4);
+        len += 5;
+        cursor += 4;  // Empty denominator, ready for the next digit.
+        return;
+    }
+    if (insert_text(buffer, len, cursor, grouped_blank ? "(()/())" : "()/()")) {
+        cursor -= grouped_blank ? 5 : 4;
         if (cursor < 1) {
             cursor = 1;
         }
@@ -670,17 +1000,31 @@ void backspace(char* buffer, int& len, int& cursor) {
         --cursor;
         return;
     }
-    const char* atomic_functions[] = {"sin(",
-                                      "cos(",
-                                      "tan(",
+    int constant_end = 0;
+    if (cursor >= 2 && constant_label_at(buffer, cursor - 2, len, constant_end) != nullptr && constant_end == cursor) {
+        delete_range(buffer, len, cursor - 2, 2);
+        cursor -= 2;
+        return;
+    }
+    // Match inverse names before their shorter suffixes.
+    const char* atomic_functions[] = {"asinh(",
+                                      "acosh(",
+                                      "atanh(",
+                                      "sinh(",
+                                      "cosh(",
+                                      "tanh(",
                                       "asin(",
                                       "acos(",
                                       "atan(",
+                                      "sin(",
+                                      "cos(",
+                                      "tan(",
                                       "abs(",
                                       "round(",
                                       "iPart(",
                                       "fPart(",
                                       "int(",
+                                      "not(",
                                       "min(",
                                       "max(",
                                       "lcm(",
@@ -976,97 +1320,20 @@ void push_history(const char* expression, const char* result, bool error) {
     clear_history_selection();
 }
 
+void format_significant_value(CalcReal value, char* out, std::size_t size, int precision) {
+    if (!format_number(value, out, size, precision)) copy_string(out, size, "ERR");
+}
+
 void format_value(CalcReal value, char* out, std::size_t size) {
-    if (out == nullptr || size == 0u) {
-        return;
-    }
-    out[0] = '\0';
-    std::size_t pos = 0;
-
-    if (!std::isfinite(value)) {
-        copy_string(out, size, "ERR");
-        return;
-    }
-    if (value < 0.0) {
-        append_char(out, size, pos, '-');
-        value = -value;
-    }
-    if (value < 0.0000005) {
-        append_char(out, size, pos, '0');
-        return;
-    }
-
-    if (value >= 10000000.0 || value < 0.001) {
-        int exponent = 0;
-        while (value >= 10.0) {
-            value /= 10.0;
-            ++exponent;
-        }
-        while (value < 1.0) {
-            value *= 10.0;
-            --exponent;
-        }
-        append_fixed_abs(out, size, pos, value, 5);
-        append_char(out, size, pos, 'E');
-        if (exponent < 0) {
-            append_char(out, size, pos, '-');
-            exponent = -exponent;
-        }
-        append_uint(out, size, pos, static_cast<unsigned int>(exponent));
-        return;
-    }
-
-    append_fixed_abs(out, size, pos, value, 6);
+    format_significant_value(value, out, size, sizeof(CalcReal) == sizeof(float) ? 7 : 10);
 }
 
-CalcReal round_table_value(CalcReal value) {
-    if (!std::isfinite(value)) {
-        return value;
-    }
-    constexpr CalcReal scale = static_cast<CalcReal>(10000.0);
-    return std::round(value * scale) / scale;
-}
-
-int scientific_exponent_chars(CalcReal value) {
-    int exponent = 0;
-    value = std::fabs(value);
-    if (value == real(0.0)) return 0;
-    while (value >= real(10.0)) {
-        value /= real(10.0);
-        ++exponent;
-    }
-    while (value < real(1.0)) {
-        value *= real(10.0);
-        --exponent;
-    }
-    int digits = 1;
-    for (int magnitude = exponent < 0 ? -exponent : exponent; magnitude >= 10; magnitude /= 10) ++digits;
-    return 1 + (exponent < 0 ? 1 : 0) + digits;
-}
-
-void format_scientific_value(CalcReal value, char* out, std::size_t size, int precision) {
-    out[0] = '\0';
-    std::size_t pos = 0;
-    if (value < real(0.0)) {
-        append_char(out, size, pos, '-');
-        value = -value;
-    }
-    int exponent = 0;
-    while (value >= real(10.0)) {
-        value /= real(10.0);
-        ++exponent;
-    }
-    while (value > real(0.0) && value < real(1.0)) {
-        value *= real(10.0);
-        --exponent;
-    }
-    append_fixed_abs(out, size, pos, value, precision);
-    append_char(out, size, pos, 'E');
-    if (exponent < 0) {
-        append_char(out, size, pos, '-');
-        exponent = -exponent;
-    }
-    append_uint(out, size, pos, static_cast<unsigned int>(exponent));
+bool same_display_value(CalcReal lhs, CalcReal rhs) {
+    char lhs_text[32]{};
+    char rhs_text[32]{};
+    format_value(lhs, lhs_text, sizeof(lhs_text));
+    format_value(rhs, rhs_text, sizeof(rhs_text));
+    return std::strcmp(lhs_text, rhs_text) == 0;
 }
 
 void format_table_value(CalcReal value, char* out, std::size_t size, int max_chars) {
@@ -1078,54 +1345,16 @@ void format_table_value(CalcReal value, char* out, std::size_t size, int max_cha
         copy_string(out, size, "ERR");
         return;
     }
-    if (std::fabs(value) < real(0.00000000005)) {
-        value = real(0.0);
-    }
     if (max_chars < 4) {
         max_chars = 4;
     }
-    const CalcReal abs_value = value < real(0.0) ? -value : value;
-    if (abs_value > real(0.0) && (abs_value < real(0.001) || abs_value > real(100000.0))) {
-        const int sign_chars = value < real(0.0) ? 1 : 0;
-        const int exponent_chars = scientific_exponent_chars(value);
-        int precision = max_chars - sign_chars - 1 - exponent_chars;
-        if (precision > 0) {
-            --precision;
-        }
-        if (precision < 0) {
-            precision = 0;
-        }
-        format_scientific_value(value, out, size, precision);
-        while (static_cast<int>(std::strlen(out)) > max_chars && precision > 0) {
-            --precision;
-            format_scientific_value(value, out, size, precision);
-        }
-        return;
-    }
-    value = round_table_value(value);
-    const int sign_chars = value < real(0.0) ? 1 : 0;
-    int whole_digits = 1;
-    if (abs_value >= real(1.0)) {
-        whole_digits = 0;
-        CalcReal whole = std::floor(abs_value);
-        while (whole >= real(1.0)) {
-            whole /= real(10.0);
-            ++whole_digits;
+    const int digits = sizeof(CalcReal) == sizeof(float) ? 7 : 10;
+    for (int precision = digits; precision >= 1; --precision) {
+        format_significant_value(value, out, size, precision);
+        if (static_cast<int>(std::strlen(out)) <= max_chars) {
+            return;
         }
     }
-    int decimals = max_chars - sign_chars - whole_digits - 1;
-    if (decimals < 0) {
-        decimals = 0;
-    }
-    if (decimals > 4) {
-        decimals = 4;
-    }
-    std::size_t pos = 0;
-    if (value < real(0.0)) {
-        append_char(out, size, pos, '-');
-        value = -value;
-    }
-    append_fixed_abs(out, size, pos, value, decimals);
 }
 
 Color graph_color(int index) {
@@ -1156,7 +1385,7 @@ void sync_window_edit_from_values() {
         g.window.xmin, g.window.xmax, g.window.ymin, g.window.ymax, g.table_start, g.table_step
     };
     for (int i = 0; i < kWindowNumericRows; ++i) {
-        format_value(values[i], g.window_edit[i], sizeof(g.window_edit[i]));
+        format_number(values[i], g.window_edit[i], sizeof(g.window_edit[i]));
         g.window_edit_len[i] = static_cast<int>(std::strlen(g.window_edit[i]));
         g.window_edit_cursor[i] = g.window_edit_len[i];
     }
@@ -1176,7 +1405,30 @@ bool parse_window_value(int index, CalcReal& value) {
     return true;
 }
 
+void commit_window_axis(CalcReal& minimum, CalcReal& maximum,
+                        CalcReal old_minimum, CalcReal old_maximum, int maximum_row) {
+    const bool adjusted = maximum <= minimum;
+    if (adjusted) {
+        maximum = minimum + real(0.1);
+        if (!(maximum > minimum)) {
+            maximum = std::nextafter(minimum, std::numeric_limits<CalcReal>::infinity());
+        }
+    }
+    if (!graph_axis_valid(minimum, maximum)) {
+        minimum = old_minimum;
+        maximum = old_maximum;
+        return;  // Keep the rejected text editable without damaging the window.
+    }
+    if (adjusted) {
+        // Preserve adjacent representable bounds even at large magnitudes.
+        format_number(maximum, g.window_edit[maximum_row], sizeof(g.window_edit[maximum_row]));
+        g.window_edit_len[maximum_row] = static_cast<int>(std::strlen(g.window_edit[maximum_row]));
+        g.window_edit_cursor[maximum_row] = g.window_edit_len[maximum_row];
+    }
+}
+
 void commit_window_edits() {
+    const GraphWindow previous = g.window;
     CalcReal values[kWindowNumericRows]{};
     for (int i = 0; i < kWindowNumericRows; ++i) {
         if (!parse_window_value(i, values[i])) {
@@ -1189,50 +1441,39 @@ void commit_window_edits() {
     g.window.ymax = values[3];
     g.table_start = values[4];
     g.table_step = values[5];
-    if (g.window.xmax <= g.window.xmin + real(0.1)) {
-        g.window.xmax = g.window.xmin + real(0.1);
-        format_value(g.window.xmax, g.window_edit[1], sizeof(g.window_edit[1]));
-        g.window_edit_len[1] = static_cast<int>(std::strlen(g.window_edit[1]));
-        g.window_edit_cursor[1] = g.window_edit_len[1];
-    }
-    if (g.window.ymax <= g.window.ymin + real(0.1)) {
-        g.window.ymax = g.window.ymin + real(0.1);
-        format_value(g.window.ymax, g.window_edit[3], sizeof(g.window_edit[3]));
-        g.window_edit_len[3] = static_cast<int>(std::strlen(g.window_edit[3]));
-        g.window_edit_cursor[3] = g.window_edit_len[3];
-    }
+    commit_window_axis(g.window.xmin, g.window.xmax, previous.xmin, previous.xmax, 1);
+    commit_window_axis(g.window.ymin, g.window.ymax, previous.ymin, previous.ymax, 3);
 }
 
 bool insert_window_value_key(Key key, char* buffer, int& len, int& cursor) {
+    // Window, solver and trace fields are smaller than the expression editor.
+    const char* text = nullptr;
     switch (key) {
-        case Key::Digit0: return insert_text(buffer, len, cursor, "0");
-        case Key::Digit1: return insert_text(buffer, len, cursor, "1");
-        case Key::Digit2: return insert_text(buffer, len, cursor, "2");
-        case Key::Digit3: return insert_text(buffer, len, cursor, "3");
-        case Key::Digit4: return insert_text(buffer, len, cursor, "4");
-        case Key::Digit5: return insert_text(buffer, len, cursor, "5");
-        case Key::Digit6: return insert_text(buffer, len, cursor, "6");
-        case Key::Digit7: return insert_text(buffer, len, cursor, "7");
-        case Key::Digit8: return insert_text(buffer, len, cursor, "8");
-        case Key::Digit9: return insert_text(buffer, len, cursor, "9");
-        case Key::Dot: return insert_text(buffer, len, cursor, ".");
+        case Key::Digit0: text = "0"; break;
+        case Key::Digit1: text = "1"; break;
+        case Key::Digit2: text = "2"; break;
+        case Key::Digit3: text = "3"; break;
+        case Key::Digit4: text = "4"; break;
+        case Key::Digit5: text = "5"; break;
+        case Key::Digit6: text = "6"; break;
+        case Key::Digit7: text = "7"; break;
+        case Key::Digit8: text = "8"; break;
+        case Key::Digit9: text = "9"; break;
+        case Key::Dot: text = "."; break;
         case Key::Negate:
-        case Key::Subtract: return insert_text(buffer, len, cursor, "-");
-        case Key::Add: return insert_text(buffer, len, cursor, "+");
-        case Key::Divide: return insert_text(buffer, len, cursor, "/");
-        case Key::LParen: return insert_text(buffer, len, cursor, "(");
-        case Key::RParen: return insert_text(buffer, len, cursor, ")");
-        case Key::ConstE: return insert_text(buffer, len, cursor, "E");
+        case Key::Subtract: text = "-"; break;
+        case Key::Add: text = "+"; break;
+        case Key::Divide: text = "/"; break;
+        case Key::LParen: text = "("; break;
+        case Key::RParen: text = ")"; break;
+        case Key::ConstE: text = "E"; break;
         default: return false;
     }
+    return insert_text(buffer, len, cursor, text, kWindowValueCapacity);
 }
 
 bool near_zero(CalcReal value) {
     return std::fabs(value) < real(0.0000000005);
-}
-
-bool near_one(CalcReal value) {
-    return std::fabs(std::fabs(value) - real(1.0)) < real(0.0000000005);
 }
 
 void append_imaginary_part(char* out, std::size_t size, std::size_t& pos, CalcReal imag_part, bool include_plus) {
@@ -1241,18 +1482,20 @@ void append_imaginary_part(char* out, std::size_t size, std::size_t& pos, CalcRe
     } else if (include_plus) {
         append_char(out, size, pos, '+');
     }
-    if (!near_one(imag_part)) {
-        append_fixed_abs(out, size, pos, imag_part, 6);
+    if (std::fabs(imag_part) != real(1.0)) {
+        char coefficient[32]{};
+        format_value(std::fabs(imag_part), coefficient, sizeof(coefficient));
+        append_string(out, size, pos, coefficient);
     }
     append_char(out, size, pos, 'i');
 }
 
 void format_complex_value(CalcReal real_part, CalcReal imag_part, char* out, std::size_t size) {
-    if (near_zero(imag_part)) {
+    if (imag_part == real(0.0)) {
         format_value(real_part, out, size);
         return;
     }
-    if (near_zero(real_part)) {
+    if (real_part == real(0.0)) {
         std::size_t pos = 0;
         append_imaginary_part(out, size, pos, imag_part, false);
         return;
@@ -1283,22 +1526,40 @@ bool format_fraction_approx(CalcReal value, char* out, std::size_t size) {
     if (!std::isfinite(value)) {
         return false;
     }
+    if (value == real(0.0)) {
+        copy_string(out, size, "0");
+        return true;
+    }
+    // Beyond these bounds integers stop being exactly representable. Keeping
+    // the conversion well inside long long's range also prevents undefined
+    // float-to-integer casts for very large calculator results.
+    const CalcReal numerator_limit = sizeof(CalcReal) == sizeof(float)
+                                         ? real(16777215.0)
+                                         : real(9007199254740991.0);
+    const CalcReal tolerance = std::fabs(value) *
+                              (sizeof(CalcReal) == sizeof(float) ? real(0.000001) : real(0.000000001));
     long long best_num = 0;
     long long best_den = 1;
     CalcReal best_err = std::fabs(value);
     for (int den = 1; den <= kMaxDen; ++den) {
         const CalcReal scaled = value * static_cast<CalcReal>(den);
-        const long long num = static_cast<long long>(scaled >= real(0.0) ? std::floor(scaled + real(0.5))
-                                                                         : std::ceil(scaled - real(0.5)));
+        if (!std::isfinite(scaled) || std::fabs(scaled) > numerator_limit) {
+            break;
+        }
+        const long long num = static_cast<long long>(std::round(scaled));
         const CalcReal err = std::fabs(value - static_cast<CalcReal>(num) / static_cast<CalcReal>(den));
-        if (err < best_err) {
+        if (err < best_err && err <= tolerance &&
+            same_display_value(value, static_cast<CalcReal>(num) / static_cast<CalcReal>(den))) {
             best_err = err;
             best_num = num;
             best_den = den;
-            if (err < real(0.0000000005)) {
+            if (err <= tolerance) {
                 break;
             }
         }
+    }
+    if (best_num == 0 || best_err > tolerance) {
+        return false;
     }
     const long long div = gcd_ll(best_num, best_den);
     best_num /= div;
@@ -1312,7 +1573,7 @@ bool format_fraction_approx(CalcReal value, char* out, std::size_t size) {
 }
 
 bool format_surd_approx(CalcReal value, char* out, std::size_t size) {
-    if (!std::isfinite(value) || near_zero(value)) {
+    if (!std::isfinite(value) || value == real(0.0)) {
         return false;
     }
     const bool negative = value < real(0.0);
@@ -1320,18 +1581,27 @@ bool format_surd_approx(CalcReal value, char* out, std::size_t size) {
     int best_coeff = 0;
     int best_rad = 0;
     int best_den = 1;
-    CalcReal best_err = real(0.00000001);
+    CalcReal best_err = target * (sizeof(CalcReal) == sizeof(float) ? real(0.000001) : real(0.000000001));
     for (int rad = 2; rad <= 32; ++rad) {
-        const int root = static_cast<int>(std::sqrt(static_cast<CalcReal>(rad)) + real(0.5));
-        if (root * root == rad) {
+        bool squarefree = true;
+        for (int factor = 2; factor * factor <= rad; ++factor) {
+            if (rad % (factor * factor) == 0) {
+                squarefree = false;
+                break;
+            }
+        }
+        if (!squarefree) {
             continue;
         }
         const CalcReal sqrt_rad = std::sqrt(static_cast<CalcReal>(rad));
         for (int den = 1; den <= 16; ++den) {
             for (int coeff = 1; coeff <= 16; ++coeff) {
+                if (gcd_ll(coeff, den) != 1) {
+                    continue;
+                }
                 const CalcReal candidate = static_cast<CalcReal>(coeff) * sqrt_rad / static_cast<CalcReal>(den);
                 const CalcReal err = std::fabs(target - candidate);
-                if (err < best_err) {
+                if (err < best_err && same_display_value(target, candidate)) {
                     best_err = err;
                     best_coeff = coeff;
                     best_rad = rad;
@@ -1376,7 +1646,7 @@ void append_fraction_mode_imaginary(char* out, std::size_t size, std::size_t& po
         append_char(out, size, pos, '+');
     }
     const CalcReal magnitude = imag_part < real(0.0) ? -imag_part : imag_part;
-    if (!near_one(magnitude)) {
+    if (magnitude != real(1.0)) {
         char coeff[32]{};
         format_fraction_mode_part(magnitude, coeff, sizeof(coeff));
         append_string(out, size, pos, coeff);
@@ -1385,11 +1655,11 @@ void append_fraction_mode_imaginary(char* out, std::size_t size, std::size_t& po
 }
 
 void format_fraction_mode_result(const EvalResult& result, char* out, std::size_t size) {
-    if (near_zero(result.imag)) {
+    if (result.imag == real(0.0)) {
         format_fraction_mode_part(result.value, out, size);
         return;
     }
-    if (near_zero(result.value)) {
+    if (result.value == real(0.0)) {
         std::size_t pos = 0;
         append_fraction_mode_imaginary(out, size, pos, result.imag, false);
         return;
@@ -1417,7 +1687,7 @@ void toggle_fraction_decimal() {
     }
     EvalContext copy = g.eval;
     EvalResult result = evaluate_expression(source, copy);
-    if (!result.ok || !near_zero(result.imag)) {
+    if (!result.ok || result.imag != real(0.0)) {
         return;
     }
     char text[kExpressionCapacity]{};
@@ -1426,7 +1696,7 @@ void toggle_fraction_decimal() {
     } else if (format_surd_approx(result.value, text, sizeof(text))) {
         // Prefer compact exact-looking radicals for common trig values.
     } else if (!format_fraction_approx(result.value, text, sizeof(text))) {
-        return;
+        format_value(result.value, text, sizeof(text));
     }
     copy_string(g.home_expr, sizeof(g.home_expr), text);
     g.home_len = static_cast<int>(std::strlen(g.home_expr));
@@ -1483,7 +1753,7 @@ void evaluate_home() {
     expression = sanitized;
 
     EvalResult result = evaluate_expression(expression, g.eval);
-    char formatted[32]{};
+    char formatted[64]{};
     if (result.ok) {
         format_result_value(result, formatted, sizeof(formatted));
         push_history(expression, formatted, false);
@@ -1607,45 +1877,91 @@ void edit_expression_key(Key key, char* buffer, int& len, int& cursor) {
     normalize_cursor(buffer, len, cursor);
 }
 
+int math_tab_count() {
+    return g.math_menu_kind == MathMenuKind::Math ? kMathTabCount : 2;
+}
+
+int math_visible_rows() {
+    if (g.math_menu_kind == MathMenuKind::Catalog) return kCatalogVisibleRows;
+    // Reserve two help lines for TEST, DISTR and the main Math tab.
+    return g.math_menu_kind == MathMenuKind::Math && g.math_tab != 0 ? kMathVisibleRows : 10;
+}
+
+const MathMenuTab& math_tab_at(int index) {
+    if (g.math_menu_kind == MathMenuKind::Distribution) return kDistributionTabs[index];
+    if (g.math_menu_kind == MathMenuKind::Test) return kTestTabs[index];
+    return kMathTabs[index];
+}
+
 const MathMenuTab& current_math_tab() {
     if (g.math_tab < 0) {
         g.math_tab = 0;
     }
-    if (g.math_tab >= kMathTabCount) {
-        g.math_tab = kMathTabCount - 1;
+    if (g.math_tab >= math_tab_count()) {
+        g.math_tab = math_tab_count() - 1;
     }
-    return kMathTabs[g.math_tab];
+    return math_tab_at(g.math_tab);
 }
 
 void ensure_math_selection_visible() {
-    const MathMenuTab& tab = current_math_tab();
+    const int count = g.math_menu_kind == MathMenuKind::Catalog ?
+        g.catalog_match_count : current_math_tab().count;
+    if (count == 0) {
+        g.math_row = g.math_first_row = 0;
+        return;
+    }
     if (g.math_row < 0) {
         g.math_row = 0;
     }
-    if (g.math_row >= tab.count) {
-        g.math_row = tab.count - 1;
+    if (g.math_row >= count) {
+        g.math_row = count - 1;
     }
     if (g.math_first_row > g.math_row) {
         g.math_first_row = g.math_row;
     }
-    if (g.math_row >= g.math_first_row + kMathVisibleRows) {
-        g.math_first_row = g.math_row - kMathVisibleRows + 1;
+    if (g.math_row >= g.math_first_row + math_visible_rows()) {
+        g.math_first_row = g.math_row - math_visible_rows() + 1;
     }
     if (g.math_first_row < 0) {
         g.math_first_row = 0;
     }
-    const int max_first = tab.count > kMathVisibleRows ? tab.count - kMathVisibleRows : 0;
+    const int max_first = count > math_visible_rows() ? count - math_visible_rows() : 0;
     if (g.math_first_row > max_first) {
         g.math_first_row = max_first;
     }
 }
 
-void open_math_menu() {
-    if (g.screen != Screen::MathMenu) {
-        g.math_return_screen = g.screen;
+bool catalog_name_matches(const char* name) {
+    for (const char* start = name; *start != '\0'; ++start) {
+        int i = 0;
+        while (g.catalog_query[i] != '\0' && start[i] != '\0' &&
+               std::toupper(static_cast<unsigned char>(start[i])) == g.catalog_query[i]) ++i;
+        if (g.catalog_query[i] == '\0') return true;
+    }
+    return false;
+}
+
+void filter_catalog() {
+    g.catalog_match_count = 0;
+    for (int i = 0; i < kCatalogCount; ++i) {
+        if (catalog_name_matches(kCatalog[i].name))
+            g_catalog_matches[g.catalog_match_count++] = static_cast<std::uint8_t>(i);
+    }
+    g.math_row = g.math_first_row = 0;
+    g.catalog_insert_failed = false;
+}
+
+void open_math_menu(MathMenuKind kind = MathMenuKind::Math) {
+    if (g.screen != Screen::MathMenu || g.math_menu_kind != kind) {
+        if (g.screen != Screen::MathMenu) g.math_return_screen = g.screen;
         g.math_tab = 0;
         g.math_row = 0;
         g.math_first_row = 0;
+    }
+    g.math_menu_kind = kind;
+    if (kind == MathMenuKind::Catalog) {
+        g.catalog_query[0] = '\0';
+        filter_catalog();
     }
     g.zoom_pending = false;
     g.screen = Screen::MathMenu;
@@ -1653,6 +1969,21 @@ void open_math_menu() {
 }
 
 bool math_editor(char*& buffer, int*& len, int*& cursor, int*& scroll_x) {
+    if (g.math_return_screen == Screen::Solver && g.solver_selection == 0) {
+        buffer = g.solver_expr;
+        len = &g.solver_len;
+        cursor = &g.solver_cursor;
+        scroll_x = &g.solver_scroll_x;
+        return true;
+    }
+    if (g.math_return_screen == Screen::Statistics && g.stats.tab == 0) {
+        g.stats.editing = true;
+        buffer = g.stats.edit;
+        len = &g.stats.edit_len;
+        cursor = &g.stats.edit_cursor;
+        scroll_x = &g.stats.edit_scroll;
+        return true;
+    }
     if (g.math_return_screen == Screen::YEquals) {
         buffer = g.y_expr[g.y_selection];
         len = &g.y_len[g.y_selection];
@@ -1669,8 +2000,11 @@ bool math_editor(char*& buffer, int*& len, int*& cursor, int*& scroll_x) {
 
 void finish_math_insert(char* buffer, int& len, int& cursor, int& scroll_x) {
     normalize_cursor(buffer, len, cursor);
-    ensure_cursor_visible(buffer, len, cursor, g.math_return_screen == Screen::YEquals ? kLcdWidth - 62 : kLcdWidth - 26, scroll_x);
-    g.screen = g.math_return_screen == Screen::YEquals ? Screen::YEquals : Screen::Home;
+    const int width = g.math_return_screen == Screen::Statistics ? kStatsEditorWidth :
+                      (g.math_return_screen == Screen::YEquals ? kLcdWidth - 62 :
+                       g.math_return_screen == Screen::Solver ? kLcdWidth - 58 : kLcdWidth - 26);
+    ensure_cursor_visible(buffer, len, cursor, width, scroll_x);
+    g.screen = g.math_return_screen;
     clear_history_selection();
 }
 
@@ -1684,11 +2018,16 @@ void insert_mixed_fraction(char* buffer, int& len, int& cursor) {
 }
 
 void select_math_item(const MathMenuItem& item) {
+    // Unimplemented conversions stay visible in the menu with an explanation;
+    // selecting one must not silently dismiss the menu or modify an editor.
+    if (item.action == MathMenuAction::NoOp) return;
     char* buffer = nullptr;
     int* len = nullptr;
     int* cursor = nullptr;
     int* scroll_x = nullptr;
+    const bool previous_stats_editing = g.stats.editing;
     const bool editor_target = math_editor(buffer, len, cursor, scroll_x);
+    const int previous_length = *len;
 
     switch (item.action) {
         case MathMenuAction::FracOutput:
@@ -1708,7 +2047,6 @@ void select_math_item(const MathMenuItem& item) {
             open_solver();
             return;
         case MathMenuAction::NoOp:
-            g.screen = editor_target ? g.math_return_screen : Screen::Home;
             return;
         case MathMenuAction::InsertFunction:
             insert_function_open_auto(buffer, *len, *cursor, item.text);
@@ -1737,9 +2075,15 @@ void select_math_item(const MathMenuItem& item) {
             break;
     }
 
+    if (g.math_menu_kind == MathMenuKind::Catalog && *len == previous_length) {
+        g.stats.editing = previous_stats_editing;
+        g.catalog_insert_failed = true;
+        return;
+    }
     if (!editor_target) {
         g.math_return_screen = Screen::Home;
     }
+    if (g.math_return_screen == Screen::Solver && *len != previous_length) g.solver_status[0] = '\0';
     finish_math_insert(buffer, *len, *cursor, *scroll_x);
 }
 
@@ -1776,7 +2120,58 @@ void select_math_direct(char direct) {
     }
 }
 
+bool handle_catalog_key(Key key) {
+    if (key == Key::Clear) {
+        g.screen = g.math_return_screen;
+        return true;
+    }
+    if (key == Key::Back || key == Key::Delete) {
+        const std::size_t length = std::strlen(g.catalog_query);
+        if (length > 0) {
+            g.catalog_query[length - 1] = '\0';
+            filter_catalog();
+        }
+        return true;
+    }
+    if (key == Key::Up || key == Key::Down || key == Key::Left || key == Key::Right) {
+        g.catalog_insert_failed = false;
+        if (g.catalog_match_count > 0) {
+            if (key == Key::Up) {
+                g.math_row = g.math_row == 0 ? g.catalog_match_count - 1 : g.math_row - 1;
+            } else if (key == Key::Down) {
+                g.math_row = (g.math_row + 1) % g.catalog_match_count;
+            } else {
+                g.math_row += key == Key::Left ? -kCatalogVisibleRows : kCatalogVisibleRows;
+            }
+            ensure_math_selection_visible();
+        }
+        return true;
+    }
+    if (key == Key::Enter) {
+        if (g.catalog_match_count > 0)
+            select_math_item(*kCatalog[g_catalog_matches[g.math_row]].item);
+        return true;
+    }
+    char ch = key_letter(key);
+    if (key == Key::X) ch = 'X';
+    if (key >= Key::Digit0 && key <= Key::Digit9)
+        ch = static_cast<char>('0' + static_cast<int>(key) - static_cast<int>(Key::Digit0));
+    if (ch != '\0') {
+        const std::size_t length = std::strlen(g.catalog_query);
+        if (length + 1 < sizeof(g.catalog_query)) {
+            g.catalog_query[length] = ch;
+            g.catalog_query[length + 1] = '\0';
+            filter_catalog();
+        }
+        return true;
+    }
+    return false;
+}
+
 void handle_math_menu_key(Key key) {
+    // Catalog input is handled before global keys so physical alpha legends
+    // such as MATH=A and subtraction=W search instead of leaving the menu.
+    if (g.math_menu_kind == MathMenuKind::Catalog) return;
     if (key == Key::Clear) {
         g.screen = g.math_return_screen == Screen::MathMenu ? Screen::Home : g.math_return_screen;
         return;
@@ -1791,7 +2186,7 @@ void handle_math_menu_key(Key key) {
         return;
     }
     if (key == Key::Right) {
-        if (g.math_tab + 1 < kMathTabCount) {
+        if (g.math_tab + 1 < math_tab_count()) {
             ++g.math_tab;
             g.math_row = 0;
             g.math_first_row = 0;
@@ -1828,32 +2223,35 @@ void handle_math_menu_key(Key key) {
 }
 
 void pan_graph(CalcReal dx_fraction, CalcReal dy_fraction) {
+    GraphWindow next = g.window;
     const CalcReal dx = (g.window.xmax - g.window.xmin) * dx_fraction;
     const CalcReal dy = (g.window.ymax - g.window.ymin) * dy_fraction;
-    g.window.xmin += dx;
-    g.window.xmax += dx;
-    g.window.ymin += dy;
-    g.window.ymax += dy;
-}
-
-void zoom_graph(CalcReal factor) {
-    const CalcReal cx = (g.window.xmin + g.window.xmax) * real(0.5);
-    const CalcReal cy = (g.window.ymin + g.window.ymax) * real(0.5);
-    const CalcReal hx = (g.window.xmax - g.window.xmin) * real(0.5) * factor;
-    const CalcReal hy = (g.window.ymax - g.window.ymin) * real(0.5) * factor;
-    g.window.xmin = cx - hx;
-    g.window.xmax = cx + hx;
-    g.window.ymin = cy - hy;
-    g.window.ymax = cy + hy;
+    next.xmin += dx;
+    next.xmax += dx;
+    next.ymin += dy;
+    next.ymax += dy;
+    // At a narrow, far-offset window, a tenth of the span may round away.
+    // Move one representable step when possible instead of trapping the arrows.
+    const CalcReal infinity = std::numeric_limits<CalcReal>::infinity();
+    if (dx_fraction != real(0) && next.xmin == g.window.xmin && next.xmax == g.window.xmax) {
+        next.xmin = std::nextafter(next.xmin, dx_fraction > real(0) ? infinity : -infinity);
+        next.xmax = std::nextafter(next.xmax, dx_fraction > real(0) ? infinity : -infinity);
+    }
+    if (dy_fraction != real(0) && next.ymin == g.window.ymin && next.ymax == g.window.ymax) {
+        next.ymin = std::nextafter(next.ymin, dy_fraction > real(0) ? infinity : -infinity);
+        next.ymax = std::nextafter(next.ymax, dy_fraction > real(0) ? infinity : -infinity);
+    }
+    if (graph_window_valid(next)) {
+        g.window = next;
+        sync_window_edit_from_values();
+    }
 }
 
 void zoom_graph_at(CalcReal factor, CalcReal cx, CalcReal cy) {
-    const CalcReal hx = (g.window.xmax - g.window.xmin) * real(0.5) * factor;
-    const CalcReal hy = (g.window.ymax - g.window.ymin) * real(0.5) * factor;
-    g.window.xmin = cx - hx;
-    g.window.xmax = cx + hx;
-    g.window.ymin = cy - hy;
-    g.window.ymax = cy + hy;
+    const CalcReal hx = (g.window.xmax - g.window.xmin) * (real(0.5) * factor);
+    const CalcReal hy = (g.window.ymax - g.window.ymin) * (real(0.5) * factor);
+    const GraphWindow next{cx - hx, cx + hx, cy - hy, cy + hy};
+    if (factor > real(0) && graph_window_valid(next)) g.window = next;
 }
 
 void zoom_graph_trace_or_origin(CalcReal factor) {
@@ -1954,6 +2352,155 @@ Key translate_layer_key(Key key) {
     return key;
 }
 
+void stats_keep_visible() {
+    StatisticsState& s = g.stats;
+    const int last = s.lists[s.list].count;
+    if (s.row > last) s.row = last;
+    if (s.row < 0) s.row = 0;
+    if (s.row < s.first_row) s.first_row = s.row;
+    if (s.row >= s.first_row + 8) s.first_row = s.row - 7;
+    if (s.list < s.first_list) s.first_list = s.list;
+    if (s.list >= s.first_list + 3) s.first_list = s.list - 2;
+}
+
+void stats_cancel_edit() {
+    g.stats.editing = false;
+    g.stats.edit[0] = '\0';
+    g.stats.edit_len = g.stats.edit_cursor = g.stats.edit_scroll = 0;
+    g.stats.status[0] = '\0';
+}
+
+bool stats_commit_edit() {
+    StatisticsState& s = g.stats;
+    if (!s.editing || s.edit_len == 0) return false;
+    if (s.row >= kListCapacity) {
+        copy_string(s.status, sizeof(s.status), "List full; select a cell to edit");
+        return false;
+    }
+    EvalContext context = g.eval;
+    char expression[kExpressionCapacity]{};
+    sanitize_expression(s.edit, expression, sizeof(expression));
+    const EvalResult result = evaluate_expression(expression, context);
+    if (!result.ok || result.imag != 0 || !std::isfinite(result.value)) {
+        copy_string(s.status, sizeof(s.status), result.ok ? "Use a finite real value" : eval_error_text(result.error));
+        return false;
+    }
+    NumericList& list = s.lists[s.list];
+    list.values[s.row] = result.value;
+    if (s.row == list.count) ++list.count;
+    stats_cancel_edit();
+    if (s.row < kListCapacity) ++s.row;
+    stats_keep_visible();
+    return true;
+}
+
+void stats_calculate() {
+    StatisticsState& s = g.stats;
+    const NumericList* frequencies = s.frequency_list < 0 ? nullptr : &s.lists[s.frequency_list];
+    const StatsError error = s.tab == 1
+        ? one_variable_stats(s.lists[s.x_list], frequencies, s.one)
+        : two_variable_stats(s.lists[s.x_list], s.lists[s.y_list], frequencies, s.two);
+    copy_string(s.status, sizeof(s.status), stats_error_text(error));
+    s.results = error == StatsError::None;
+    s.result_page = 0;
+}
+
+void handle_statistics_key(Key key) {
+    StatisticsState& s = g.stats;
+    if (key == Key::Stat) return;
+    if (s.tab == 0) {
+        if (s.editing) {
+            if (key == Key::Enter) {
+                stats_commit_edit();
+            } else if (key == Key::Clear) {
+                stats_cancel_edit();
+            } else {
+                s.status[0] = '\0';
+                edit_expression_key(key, s.edit, s.edit_len, s.edit_cursor);
+                ensure_cursor_visible(s.edit, s.edit_len, s.edit_cursor, kStatsEditorWidth, s.edit_scroll);
+            }
+            return;
+        }
+        s.status[0] = '\0';
+        if (key == Key::Clear || key == Key::Back) {
+            g.screen = Screen::Home;
+        } else if (key == Key::Left || key == Key::Right) {
+            const int next = s.list + (key == Key::Left ? -1 : 1);
+            if (next >= 0 && next < kListCount) s.list = next;
+        } else if (key == Key::Up || key == Key::Down) {
+            s.row += key == Key::Up ? -1 : 1;
+        } else if (key == Key::Delete) {
+            NumericList& list = s.lists[s.list];
+            if (s.row < list.count) {
+                for (int i = s.row + 1; i < list.count; ++i) list.values[i - 1] = list.values[i];
+                list.values[--list.count] = 0;
+            }
+        } else if (s.row >= kListCapacity) {
+            copy_string(s.status, sizeof(s.status), "List full; select a cell to edit");
+        } else if (key == Key::Enter) {
+            s.editing = true;
+            if (s.row < s.lists[s.list].count) {
+                // Preserve full round-trip precision when explicitly editing a cell.
+                format_number(s.lists[s.list].values[s.row], s.edit, sizeof(s.edit));
+                s.edit_len = s.edit_cursor = static_cast<int>(std::strlen(s.edit));
+            }
+        } else {
+            if (insert_for_key(key, s.edit, s.edit_len, s.edit_cursor)) s.editing = true;
+        }
+        stats_keep_visible();
+        return;
+    }
+    if (s.results) {
+        if (key == Key::Clear || key == Key::Back) {
+            s.results = false;
+        } else if (key == Key::Up || key == Key::Left) {
+            if (s.result_page > 0) --s.result_page;
+        } else if (key == Key::Down || key == Key::Right) {
+            if (s.result_page < (s.tab == 1 ? 1 : 2)) ++s.result_page;
+        } else if (key == Key::Enter && s.tab == 2) {
+            if (s.two.regression_valid) {
+                // Explicit ENTER stores the model in Y1; viewing stats never overwrites it.
+                char slope[kNumberBufferCapacity]{};
+                char intercept[kNumberBufferCapacity]{};
+                format_number(s.two.slope, slope, sizeof(slope));
+                format_number(s.two.intercept, intercept, sizeof(intercept));
+                std::snprintf(g.y_expr[0], sizeof(g.y_expr[0]), "(%s)*X+(%s)", slope, intercept);
+                g.y_len[0] = g.y_cursor[0] = static_cast<int>(std::strlen(g.y_expr[0]));
+                g.y_expr_scroll_x[0] = 0;
+                g_graph_sample_cache_valid = false;
+                copy_string(s.status, sizeof(s.status), "Regression stored in Y1");
+            } else {
+                copy_string(s.status, sizeof(s.status), "Regression needs varying X values");
+            }
+        }
+        return;
+    }
+    const int rows = s.tab == 1 ? 2 : 3;
+    if (key == Key::Clear || key == Key::Back) {
+        s.tab = 0;
+    } else if (key == Key::Up && s.selection > 0) {
+        --s.selection;
+    } else if (key == Key::Down && s.selection < rows - 1) {
+        ++s.selection;
+    } else if (key == Key::Enter) {
+        stats_calculate();
+    } else if (key == Key::Left || key == Key::Right || (key >= Key::Digit1 && key <= Key::Digit6)) {
+        const bool frequency_row = s.selection == rows - 1;
+        int& chosen = frequency_row ? s.frequency_list : (s.selection == 0 ? s.x_list : s.y_list);
+        if (key >= Key::Digit1 && key <= Key::Digit6) {
+            chosen = static_cast<int>(key) - static_cast<int>(Key::Digit1);
+        } else {
+            chosen += key == Key::Left ? -1 : 1;
+            if (chosen >= kListCount) chosen = frequency_row ? -1 : 0;
+            if (chosen < (frequency_row ? -1 : 0)) chosen = kListCount - 1;
+        }
+        s.status[0] = '\0';
+    } else if (key == Key::Digit0 && s.selection == rows - 1) {
+        s.frequency_list = -1;
+        s.status[0] = '\0';
+    }
+}
+
 void handle_global_key(Key key) {
     switch (key) {
         case Key::Home: g.zoom_pending = false; g.screen = Screen::Home; break;
@@ -1973,7 +2520,9 @@ void handle_global_key(Key key) {
         case Key::Window:
             g.zoom_pending = false;
             sync_window_edit_from_values();
-            g.window_edit_cursor[g.window_selection] = g.window_edit_len[g.window_selection];
+            if (g.window_selection < kWindowNumericRows) {
+                g.window_edit_cursor[g.window_selection] = g.window_edit_len[g.window_selection];
+            }
             g.trace_active = false;
             clear_trace_poi_labels();
             clear_trace_entry();
@@ -1983,7 +2532,24 @@ void handle_global_key(Key key) {
         case Key::Mode: g.zoom_pending = false; g.screen = Screen::Settings; break;
         case Key::About: g.zoom_pending = false; g.screen = Screen::About; break;
         case Key::On: g.zoom_pending = false; g.screen = Screen::Home; break;
-        case Key::Math: open_math_menu(); break;
+        case Key::Math:
+            if (g.screen == Screen::Statistics && g.stats.tab == 0 && g.stats.row >= kListCapacity) {
+                copy_string(g.stats.status, sizeof(g.stats.status), "List full; select a cell to edit");
+            } else {
+                open_math_menu();
+            }
+            break;
+        case Key::Stat:
+            g.zoom_pending = false;
+            if (g.screen != Screen::Statistics) {
+                g.screen = Screen::Statistics;
+            } else if (!g.stats.editing) {
+                g.stats.tab = (g.stats.tab + 1) % 3;
+                g.stats.selection = 0;
+                g.stats.results = false;
+                g.stats.status[0] = '\0';
+            }
+            break;
         default: break;
     }
 }
@@ -2285,7 +2851,9 @@ int top_level_equal_pos(const char* expr) {
             ++depth;
         } else if (is_close_paren(expr[i]) && depth > 0) {
             --depth;
-        } else if (depth == 0 && expr[i] == '=') {
+        } else if (depth == 0 && expr[i] == '=' && expr[i + 1] != '=' &&
+                   (i == 0 || (expr[i - 1] != '=' && expr[i - 1] != '!' &&
+                               expr[i - 1] != '<' && expr[i - 1] != '>'))) {
             return i;
         }
     }
@@ -2317,7 +2885,7 @@ bool evaluate_solver_expression(const char* expr, char variable, CalcReal x, Cal
     copy.variable_imag[idx] = real(0.0);
     copy.variable_valid[idx] = true;
     EvalResult result = evaluate_expression(expr, copy);
-    if (!result.ok || std::fabs(result.imag) > real(0.000000001) || !std::isfinite(result.value)) {
+    if (!result.ok || result.imag != real(0) || !std::isfinite(result.value)) {
         return false;
     }
     value = result.value;
@@ -2353,32 +2921,56 @@ bool parse_solver_value(int row, CalcReal& value) {
     }
     EvalContext copy = g.eval;
     EvalResult result = evaluate_expression(g.solver_value[row], copy);
-    if (!result.ok || std::fabs(result.imag) > real(0.000000001) || !std::isfinite(result.value)) {
+    if (!result.ok || result.imag != real(0) || !std::isfinite(result.value)) {
         return false;
     }
     value = result.value;
     return true;
 }
 
+CalcReal solver_interpolate(CalcReal lo, CalcReal hi, CalcReal fraction) {
+    if (fraction == real(0)) return lo;
+    if (fraction == real(1)) return hi;
+    if ((lo < real(0)) != (hi < real(0))) {
+        return (real(1) - fraction) * lo + fraction * hi;
+    }
+    return fraction <= real(0.5) ? lo + (hi - lo) * fraction : hi - (hi - lo) * (real(1) - fraction);
+}
+
 bool bisect_solver_root(const char* expr, char variable, CalcReal lo, CalcReal hi, CalcReal flo, CalcReal fhi, CalcReal& root) {
-    if (std::fabs(flo) <= real(0.0000000001)) {
+    if (flo == real(0)) {
         root = lo;
         return true;
     }
-    if (std::fabs(fhi) <= real(0.0000000001)) {
+    if (fhi == real(0)) {
         root = hi;
         return true;
     }
     if ((flo < real(0.0) && fhi < real(0.0)) || (flo > real(0.0) && fhi > real(0.0))) {
         return false;
     }
-    for (int i = 0; i < 80; ++i) {
-        const CalcReal mid = (lo + hi) / real(2.0);
+    const CalcReal scale = std::fmax(std::fabs(flo), std::fabs(fhi));
+    CalcReal previous_envelope = scale;
+    CalcReal current_envelope = scale;
+    for (int i = 0; i < 96; ++i) {
+        const CalcReal mid = solver_interpolate(lo, hi, real(0.5));
+        if (mid == lo || mid == hi) {
+            // A narrow sign change may be a pole or a jump. It is a usable
+            // numerical root only if the evaluated residual also decreased.
+            const CalcReal envelope = std::fmax(std::fabs(flo), std::fabs(fhi));
+            if (std::fmin(std::fabs(flo), std::fabs(fhi)) / scale <=
+                    real(128) * std::numeric_limits<CalcReal>::epsilon() &&
+                envelope / previous_envelope < real(0.25)) {
+                root = std::fabs(flo) < std::fabs(fhi) ? lo : hi;
+                return true;
+            }
+            return false;
+        }
         CalcReal fmid = real(0.0);
         if (!solver_residual(expr, variable, mid, fmid)) {
             return false;
         }
-        if (std::fabs(fmid) <= real(0.0000000001) || std::fabs(hi - lo) <= real(0.0000000001)) {
+        if (fmid == real(0)) {
             root = mid;
             return true;
         }
@@ -2389,10 +2981,14 @@ bool bisect_solver_root(const char* expr, char variable, CalcReal lo, CalcReal h
             lo = mid;
             flo = fmid;
         }
+        // A discontinuity can have a tiny residual compared with a steep
+        // function's distant samples. Require continued local reduction too.
+        if ((i + 1) % 4 == 0) {
+            previous_envelope = current_envelope;
+            current_envelope = std::fmax(std::fabs(flo), std::fabs(fhi));
+        }
     }
-    (void)fhi;
-    root = (lo + hi) / real(2.0);
-    return true;
+    return false;
 }
 
 void run_solver() {
@@ -2420,53 +3016,91 @@ void run_solver() {
     }
     const char variable = (g.solver_variable >= 'A' && g.solver_variable <= 'Z') ? g.solver_variable : 'X';
 
+    // Honor a supplied root before a scan chooses some other interval. Exact
+    // zeros are also the safe success criterion for a root without a bracket.
+    CalcReal guess_value = real(0);
+    bool found = guess >= lo && guess <= hi && solver_residual(expr, variable, guess, guess_value) &&
+                 guess_value == real(0);
+    CalcReal root = guess;
+
     constexpr int samples = 64;
     CalcReal prev_x = lo;
     CalcReal prev_f = real(0.0);
     bool have_prev = solver_residual(expr, variable, prev_x, prev_f);
     CalcReal best_x = prev_x;
-    CalcReal best_abs = have_prev ? std::fabs(prev_f) : real(1.0e30);
-    bool found = false;
-    CalcReal root = guess;
-    for (int i = 1; i <= samples; ++i) {
-        const CalcReal x = lo + (hi - lo) * static_cast<CalcReal>(i) / static_cast<CalcReal>(samples);
+    CalcReal best_abs = have_prev ? std::fabs(prev_f) : std::numeric_limits<CalcReal>::infinity();
+    if (!found && have_prev && prev_f == real(0)) {
+        root = prev_x;
+        found = true;
+    }
+    for (int i = 1; i <= samples && !found; ++i) {
+        const CalcReal x = solver_interpolate(lo, hi, static_cast<CalcReal>(i) / real(samples));
         CalcReal f = real(0.0);
         const bool ok = solver_residual(expr, variable, x, f);
         if (ok && std::fabs(f) < best_abs) {
             best_abs = std::fabs(f);
             best_x = x;
         }
-        if (ok && have_prev && ((prev_f <= real(0.0) && f >= real(0.0)) || (prev_f >= real(0.0) && f <= real(0.0)))) {
-            found = bisect_solver_root(expr, variable, prev_x, x, prev_f, f, root);
+        if (ok && f == real(0)) {
+            root = x;
+            found = true;
             break;
+        }
+        if (ok && have_prev && ((prev_f < real(0.0) && f > real(0.0)) || (prev_f > real(0.0) && f < real(0.0)))) {
+            found = bisect_solver_root(expr, variable, prev_x, x, prev_f, f, root);
+            if (found) break;
         }
         if (ok) {
             prev_x = x;
             prev_f = f;
             have_prev = true;
+        } else {
+            have_prev = false;  // Do not bridge an undefined part of the equation.
         }
     }
     if (!found) {
         CalcReal x0 = best_x;
         CalcReal x1 = guess;
         if (x1 < lo || x1 > hi || x1 == x0) {
-            x1 = best_x + (hi - lo) / real(100.0);
-            if (x1 > hi) {
-                x1 = best_x - (hi - lo) / real(100.0);
-            }
+            x1 = solver_interpolate(best_x, best_x < solver_interpolate(lo, hi, real(0.5)) ? hi : lo, real(0.01));
         }
         CalcReal f0 = real(0.0);
         CalcReal f1 = real(0.0);
         if (solver_residual(expr, variable, x0, f0) && solver_residual(expr, variable, x1, f1)) {
-            for (int i = 0; i < 40; ++i) {
-                const CalcReal denom = f1 - f0;
-                if (std::fabs(denom) <= real(0.000000000001)) {
+            for (int i = 0; i < 96; ++i) {
+                // Anchor the secant at the smaller residual so a tiny root
+                // correction is not subtracted from a distant endpoint.
+                if (std::fabs(f0) < std::fabs(f1)) {
+                    const CalcReal tx = x0;
+                    const CalcReal tf = f0;
+                    x0 = x1;
+                    f0 = f1;
+                    x1 = tx;
+                    f1 = tf;
+                }
+                if (f1 == real(0)) {
+                    root = x1;
+                    found = true;
                     break;
                 }
-                CalcReal x2 = x1 - f1 * (x1 - x0) / denom;
-                if (x2 < lo || x2 > hi || !std::isfinite(x2)) {
-                    x2 = (x0 + x1) / real(2.0);
+                const CalcReal scale = std::fmax(std::fabs(f0), std::fabs(f1));
+                const CalcReal normalized = f1 / scale;
+                const CalcReal denom = normalized - f0 / scale;
+                if (denom == real(0)) {
+                    break;
                 }
+                CalcReal x2 = solver_interpolate(x1, x0, normalized / denom);
+                if (x2 == x1) {
+                    // Preserve subnormal corrections when f1/scale rounds to
+                    // zero although the full secant displacement is nonzero.
+                    const CalcReal distance = x1 - x0;
+                    const CalcReal scaled_distance = std::isfinite(distance) ? distance / scale : x1 / scale - x0 / scale;
+                    if (std::isfinite(scaled_distance)) x2 = x1 - (f1 / denom) * scaled_distance;
+                }
+                if (x2 < lo || x2 > hi || !std::isfinite(x2)) {
+                    x2 = solver_interpolate(x0, x1, real(0.5));
+                }
+                if (x2 == x1 || x2 == x0) break;
                 CalcReal f2 = real(0.0);
                 if (!solver_residual(expr, variable, x2, f2)) {
                     break;
@@ -2475,7 +3109,7 @@ void run_solver() {
                 f0 = f1;
                 x1 = x2;
                 f1 = f2;
-                if (std::fabs(f1) <= real(0.00000001)) {
+                if (f1 == real(0)) {
                     root = x1;
                     found = true;
                     break;
@@ -2483,12 +3117,8 @@ void run_solver() {
             }
         }
     }
-    if (!found && best_abs <= real(0.000001)) {
-        root = best_x;
-        found = true;
-    }
     if (!found) {
-        copy_string(g.solver_status, sizeof(g.solver_status), "NO SIGN CHANGE");
+        copy_string(g.solver_status, sizeof(g.solver_status), "NO CONVERGENCE");
         return;
     }
 
@@ -2529,13 +3159,17 @@ void handle_solver_key(Key key) {
         return;
     }
     if (g.solver_selection == 0) {
+        char previous[kExpressionCapacity]{};
+        copy_string(previous, sizeof(previous), g.solver_expr);
         edit_expression_key(key, g.solver_expr, g.solver_len, g.solver_cursor);
+        if (std::strcmp(previous, g.solver_expr) != 0) g.solver_status[0] = '\0';
         ensure_cursor_visible(g.solver_expr, g.solver_len, g.solver_cursor, kLcdWidth - 58, g.solver_scroll_x);
         return;
     }
     if (g.solver_selection == 1) {
         const char letter = key_letter(key);
         if (letter >= 'A' && letter <= 'Z') {
+            if (g.solver_variable != letter) g.solver_status[0] = '\0';
             g.solver_variable = letter;
         }
         return;
@@ -2549,6 +3183,7 @@ void handle_solver_key(Key key) {
                              g.solver_value_cursor[value_row] - 1,
                              1);
                 --g.solver_value_cursor[value_row];
+                g.solver_status[0] = '\0';
             }
             return;
         }
@@ -2568,6 +3203,7 @@ void handle_solver_key(Key key) {
                                     g.solver_value[value_row],
                                     g.solver_value_len[value_row],
                                     g.solver_value_cursor[value_row])) {
+            g.solver_status[0] = '\0';
             return;
         }
     }
@@ -2646,7 +3282,7 @@ bool table_manual_x_value(int row, CalcReal& value) {
 }
 
 CalcReal table_x_for_row(int row) {
-    const CalcReal step = std::fabs(g.table_step) < real(0.0000000005) ? real(1.0) : g.table_step;
+    const CalcReal step = g.table_step == 0 ? real(1.0) : g.table_step;
     return g.table_start + static_cast<CalcReal>(row) * step;
 }
 
@@ -2907,7 +3543,9 @@ constexpr int kMaxLayoutNodes = 96;
 constexpr int kMaxCursorAnchors = kExpressionCapacity + 1;
 
 struct LayoutContext {
-    LayoutNode nodes[kMaxLayoutNodes];
+    // Rendering and cursor navigation need only anchors. Diagnostic callers
+    // can provide nodes without reserving their 4.5 KiB on every UI stack.
+    LayoutNode* nodes;
     CursorAnchor anchors[kMaxCursorAnchors];
     int node_count;
     int anchor_count;
@@ -2961,7 +3599,7 @@ ExprBox placeholder_box(bool small) {
 }
 
 void add_node(LayoutContext* layout, LayoutKind kind, int start, int end, bool small, const ExprBox& box) {
-    if (layout == nullptr) {
+    if (layout == nullptr || layout->nodes == nullptr) {
         return;
     }
     if (layout->node_count >= kMaxLayoutNodes) {
@@ -3081,7 +3719,7 @@ const char* atomic_text_label_at(const char* expr, int start, int end, int& sour
         source_end = start + 3;
         return "Ans";
     }
-    return nullptr;
+    return constant_label_at(expr, start, end, source_end);
 }
 
 const char* atomic_function_label_at(const char* expr, int start, int end, int& source_end) {
@@ -3223,8 +3861,9 @@ ExprBox measure_expression_range_impl(const char* expr, int start, int end, bool
             continue;
         }
         int atomic_source_end = 0;
-        if (atomic_text_label_at(expr, i, end, atomic_source_end) != nullptr) {
-            const ExprBox box = box_from_ascent(3 * font_w(small), font_ascent(small), font_descent(small));
+        const char* atomic_label = atomic_text_label_at(expr, i, end, atomic_source_end);
+        if (atomic_label != nullptr) {
+            const ExprBox box = box_from_ascent(measure_text_width(atomic_label, small ? 1 : kTextScale), font_ascent(small), font_descent(small));
             add_node(layout, LayoutKind::TextRun, i, atomic_source_end, small, box);
             w += box.w;
             if (box.ascent > ascent) {
@@ -3303,8 +3942,7 @@ ExprBox measure_expression_range_impl(const char* expr, int start, int end, bool
 }
 
 ExprBox measure_expression_range(const char* expr, int start, int end) {
-    LayoutContext layout{};
-    return measure_expression_range_impl(expr, start, end, false, &layout, CursorRegion::Main);
+    return measure_expression_range_impl(expr, start, end, false, nullptr, CursorRegion::Main);
 }
 
 int expression_top_overhang_range(const char* expr, int start, int end) {
@@ -3402,7 +4040,7 @@ void draw_expression_range_impl(Display& display, int x, int baseline, const cha
         const char* atomic_label = atomic_text_label_at(expr, i, end, atomic_source_end);
         if (atomic_label != nullptr) {
             draw_text_scaled(display, cx, baseline - font_ascent(small), atomic_label, small ? 1 : kTextScale, fg, bg);
-            cx += 3 * font_w(small);
+            cx += measure_text_width(atomic_label, small ? 1 : kTextScale);
             i = atomic_source_end;
             continue;
         }
@@ -3454,9 +4092,9 @@ void draw_expression_range_impl(Display& display, int x, int baseline, const cha
             i = source_end;
             continue;
         }
-        char text[2] = {display_char(expr[i]), '\0'};
         const Color text_fg = (expr[i] == kAutoOpenParen || expr[i] == kAutoCloseParen) ? kGray : fg;
-        draw_text_scaled(display, cx, baseline - font_ascent(small), text, small ? 1 : kTextScale, text_fg, bg);
+        draw_glyph(display, cx, baseline - font_ascent(small), expr[i] == '*' ? U'\u00b7' : char32_t(display_char(expr[i])),
+                   small ? 1 : kTextScale, text_fg, bg);
         cx += font_w(small);
         ++i;
     }
@@ -3530,9 +4168,10 @@ void emit_anchors_range(LayoutContext& layout, int x, int baseline, const char* 
             continue;
         }
         int atomic_source_end = 0;
-        if (atomic_text_label_at(expr, i, end, atomic_source_end) != nullptr) {
+        const char* atomic_label = atomic_text_label_at(expr, i, end, atomic_source_end);
+        if (atomic_label != nullptr) {
             add_anchor(&layout, i, cx, baseline, font_h(small), region);
-            cx += 3 * font_w(small);
+            cx += measure_text_width(atomic_label, small ? 1 : kTextScale);
             i = atomic_source_end;
             add_anchor(&layout, i, cx, baseline, font_h(small), region);
             continue;
@@ -3589,7 +4228,7 @@ void emit_anchors_range(LayoutContext& layout, int x, int baseline, const char* 
 
 LayoutContext build_layout_anchors(const char* expr, int len, int x, int y) {
     LayoutContext layout{};
-    const ExprBox box = measure_expression_range_impl(expr, 0, len, false, &layout, CursorRegion::Main);
+    const ExprBox box = measure_expression_range_impl(expr, 0, len, false, nullptr, CursorRegion::Main);
     emit_anchors_range(layout, x, y + box.ascent, expr, 0, len, false, CursorRegion::Main);
     return layout;
 }
@@ -3835,6 +4474,16 @@ void render_home(Display& display) {
     if (g.history_count == 0) {
         first = 0;
         last = -1;
+        if (g.home_len == 0) {
+            const Color ink = rgb565(52, 67, 90);
+            const Color muted = rgb565(103, 116, 136);
+            draw_text(display, 12, 12, g.eval.degree_mode ? "DEG" : "RAD", muted, kWhite);
+            draw_text(display, 252, 12, g.fraction_output ? "FRACTION" : "DECIMAL", muted, kWhite);
+            draw_text_scaled(display, 40, 70, "Enter an expression", 2, ink, kWhite);
+            draw_text(display, 40, 100, "MATH  scientific functions", muted, kWhite);
+            draw_text(display, 40, 120, "STAT  lists and statistics", muted, kWhite);
+            draw_text(display, 40, 140, "Y=    equations to graph", muted, kWhite);
+        }
     }
     int y = 2;
     for (int i = last; i >= first; --i) {
@@ -3868,21 +4517,7 @@ void render_home(Display& display) {
 }
 
 bool graph_to_plot_point(const GraphWindow& window, CalcReal x, CalcReal y, int& sx, int& sy) {
-    const CalcReal w = window.xmax - window.xmin;
-    const CalcReal h = window.ymax - window.ymin;
-    if (w == real(0.0) || h == real(0.0) || !std::isfinite(x) || !std::isfinite(y)) {
-        return false;
-    }
-    constexpr int plot_h = kPlotBottom - kPlotTop;
-    const CalcReal px = (x - window.xmin) * static_cast<CalcReal>(kLcdWidth - 1) / w;
-    const CalcReal py = static_cast<CalcReal>(kPlotTop) +
-                        (window.ymax - y) * static_cast<CalcReal>(plot_h) / h;
-    if (px < real(-32768.0) || px > real(32767.0) || py < real(-32768.0) || py > real(32767.0)) {
-        return false;
-    }
-    sx = static_cast<int>(std::lround(px));
-    sy = static_cast<int>(std::lround(py));
-    return true;
+    return graph_to_viewport(window, x, y, kPlotTop, kPlotBottom, sx, sy);
 }
 
 int clip_code(int x, int y) {
@@ -3917,25 +4552,25 @@ bool clip_line_to_plot(int& x0, int& y0, int& x1, int& y1) {
             if (y1 == y0) {
                 return false;
             }
-            x = x0 + (x1 - x0) * (kPlotTop - y0) / (y1 - y0);
+            x = x0 + static_cast<int>(static_cast<std::int64_t>(x1 - x0) * (kPlotTop - y0) / (y1 - y0));
             y = kPlotTop;
         } else if ((out & 8) != 0) {
             if (y1 == y0) {
                 return false;
             }
-            x = x0 + (x1 - x0) * (kPlotBottom - y0) / (y1 - y0);
+            x = x0 + static_cast<int>(static_cast<std::int64_t>(x1 - x0) * (kPlotBottom - y0) / (y1 - y0));
             y = kPlotBottom;
         } else if ((out & 2) != 0) {
             if (x1 == x0) {
                 return false;
             }
-            y = y0 + (y1 - y0) * (kLcdWidth - 1 - x0) / (x1 - x0);
+            y = y0 + static_cast<int>(static_cast<std::int64_t>(y1 - y0) * (kLcdWidth - 1 - x0) / (x1 - x0));
             x = kLcdWidth - 1;
         } else {
             if (x1 == x0) {
                 return false;
             }
-            y = y0 + (y1 - y0) * (0 - x0) / (x1 - x0);
+            y = y0 + static_cast<int>(static_cast<std::int64_t>(y1 - y0) * (0 - x0) / (x1 - x0));
             x = 0;
         }
         if (out == c0) {
@@ -3974,7 +4609,7 @@ bool should_connect_graph_points(int eq, CalcReal x0, CalcReal y0, CalcReal x1, 
     if (!crosses_entire_window) {
         return true;
     }
-    const CalcReal mid_x = (x0 + x1) * real(0.5);
+    const CalcReal mid_x = x0 + (x1 - x0) * real(0.5);
     CalcReal mid_y = real(0.0);
     if (!evaluate_y_at(eq, mid_x, mid_y) || mid_y < g.window.ymin || mid_y > g.window.ymax) {
         return false;
@@ -3991,7 +4626,7 @@ struct TracePoi {
 CalcReal trace_step() {
     CalcReal step = (g.window.xmax - g.window.xmin) / real(200.0);
     if (!std::isfinite(step) || step <= real(0.0)) {
-        step = real(0.1);
+        step = std::numeric_limits<CalcReal>::denorm_min();
     }
     return step;
 }
@@ -4031,7 +4666,7 @@ bool refine_intersection(int a, int b, CalcReal left, CalcReal right, CalcReal& 
         return false;
     }
     for (int i = 0; i < 18; ++i) {
-        const CalcReal mid = (left + right) * real(0.5);
+        const CalcReal mid = left + (right - left) * real(0.5);
         CalcReal fa_mid = real(0.0);
         CalcReal fb_mid = real(0.0);
         if (!evaluate_y_at(a, mid, fa_mid) || !evaluate_y_at(b, mid, fb_mid)) {
@@ -4053,7 +4688,7 @@ bool refine_intersection(int a, int b, CalcReal left, CalcReal right, CalcReal& 
             fa_left = fa_mid;
         }
     }
-    out_x = (left + right) * real(0.5);
+    out_x = left + (right - left) * real(0.5);
     return evaluate_y_at(a, out_x, out_y);
 }
 
@@ -4073,7 +4708,7 @@ bool refine_extremum(int eq, bool maximum, CalcReal left, CalcReal right, CalcRe
             right = x2;
         }
     }
-    out_x = (left + right) * real(0.5);
+    out_x = left + (right - left) * real(0.5);
     return evaluate_y_at(eq, out_x, out_y);
 }
 
@@ -4146,7 +4781,7 @@ bool find_x_intercept_poi_between(CalcReal from_x, CalcReal to_x, TracePoi& poi)
     CalcReal hi = right;
     CalcReal y_lo = y_left;
     for (int i = 0; i < 18; ++i) {
-        const CalcReal mid = (lo + hi) * real(0.5);
+        const CalcReal mid = lo + (hi - lo) * real(0.5);
         CalcReal y_mid = real(0.0);
         if (!evaluate_y_at(g.trace_eq, mid, y_mid)) {
             break;
@@ -4164,7 +4799,7 @@ bool find_x_intercept_poi_between(CalcReal from_x, CalcReal to_x, TracePoi& poi)
             y_lo = y_mid;
         }
     }
-    const CalcReal poi_x = (lo + hi) * real(0.5);
+    const CalcReal poi_x = lo + (hi - lo) * real(0.5);
     if (!x_inside_interval(poi_x, from_x, to_x)) {
         return false;
     }
@@ -4318,7 +4953,7 @@ bool find_extremum_poi_between(CalcReal from_x, CalcReal to_x, TracePoi& poi) {
     TracePoi best{};
     for (int mode = 0; mode < 2; ++mode) {
         const bool local_max = mode == 1;
-        CalcReal poi_x = (left + right) * real(0.5);
+        CalcReal poi_x = left + (right - left) * real(0.5);
         CalcReal poi_y = real(0.0);
         if (!refine_extremum(g.trace_eq, local_max, left, right, poi_x, poi_y) ||
             !x_inside_interval(poi_x, from_x, to_x)) {
@@ -4412,14 +5047,16 @@ int clamp_trace_grid_index(int index) {
 }
 
 CalcReal trace_grid_x_at(int index) {
-    const CalcReal step = trace_step();
-    return clamp_trace_x(g.window.xmin + static_cast<CalcReal>(clamp_trace_grid_index(index)) * step);
+    return graph_axis_value(g.window.xmin, g.window.xmax,
+                            static_cast<CalcReal>(clamp_trace_grid_index(index)) / real(kTraceGridSteps));
 }
 
 int trace_grid_index_for_x(CalcReal x) {
-    const CalcReal step = trace_step();
-    const CalcReal relative = (x - g.window.xmin) / step;
-    return clamp_trace_grid_index(static_cast<int>(std::round(static_cast<double>(relative))));
+    if (x <= g.window.xmin) return 0;
+    if (x >= g.window.xmax) return kTraceGridSteps;
+    const CalcReal fraction = graph_axis_fraction(g.window.xmin, g.window.xmax, x);
+    if (!std::isfinite(fraction)) return kTraceGridSteps / 2;
+    return clamp_trace_grid_index(static_cast<int>(std::lround(fraction * real(kTraceGridSteps))));
 }
 
 int first_valid_trace_grid_index(int preferred_index, int& eq_out) {
@@ -4529,40 +5166,51 @@ bool parse_trace_entry(CalcReal& value) {
     return true;
 }
 
-void expand_axis_for_margin(CalcReal value, CalcReal& min_value, CalcReal& max_value) {
-    CalcReal range = max_value - min_value;
-    if (!std::isfinite(range) || range <= real(0.0)) {
-        range = real(1.0);
-        min_value = value - range * real(0.5);
-        max_value = value + range * real(0.5);
-    }
+bool expand_axis_for_margin(CalcReal value, CalcReal& min_value, CalcReal& max_value) {
+    if (!std::isfinite(value) || !graph_axis_valid(min_value, max_value)) return false;
+    const CalcReal range = max_value - min_value;
+    CalcReal next_min = min_value;
+    CalcReal next_max = max_value;
     constexpr CalcReal margin = static_cast<CalcReal>(0.2);
     const CalcReal low_margin = min_value + range * margin;
     const CalcReal high_margin = max_value - range * margin;
     if (value < low_margin) {
         const CalcReal new_range = (max_value - value) / (real(1.0) - margin);
-        min_value = max_value - new_range;
+        next_min = max_value - new_range;
     } else if (value > high_margin) {
         const CalcReal new_range = (value - min_value) / (real(1.0) - margin);
-        max_value = min_value + new_range;
+        next_max = min_value + new_range;
     }
+    if (!graph_axis_valid(next_min, next_max)) {
+        // If the margin overflows, retain as much of the old window as can
+        // coexist with the requested value. Never publish an invalid span.
+        next_min = value < min_value ? value : min_value;
+        next_max = value > max_value ? value : max_value;
+        if (!graph_axis_valid(next_min, next_max)) return false;
+    }
+    min_value = next_min;
+    max_value = next_max;
+    return true;
 }
 
 void jump_trace_to_x(CalcReal x) {
+    int eq = g.trace_eq;
     CalcReal y = real(0.0);
-    if (!evaluate_y_at(g.trace_eq, x, y)) {
-        const int eq = first_trace_equation(x);
+    if (!evaluate_y_at(eq, x, y)) {
+        eq = first_trace_equation(x);
         if (eq < 0 || !evaluate_y_at(eq, x, y)) {
             return;
         }
-        g.trace_eq = eq;
     }
     const bool offscreen = x < g.window.xmin || x > g.window.xmax || y < g.window.ymin || y > g.window.ymax;
     if (offscreen) {
-        expand_axis_for_margin(x, g.window.xmin, g.window.xmax);
-        expand_axis_for_margin(y, g.window.ymin, g.window.ymax);
+        GraphWindow next = g.window;
+        if (!expand_axis_for_margin(x, next.xmin, next.xmax) ||
+            !expand_axis_for_margin(y, next.ymin, next.ymax)) return;
+        g.window = next;
         sync_window_edit_from_values();
     }
+    g.trace_eq = eq;
     g.trace_x = x;
     g.trace_grid_index = trace_grid_index_for_x(x);
     update_trace_current_poi_labels(false);
@@ -4571,7 +5219,7 @@ void jump_trace_to_x(CalcReal x) {
 }
 
 void start_trace() {
-    g.trace_x = (g.window.xmin + g.window.xmax) * real(0.5);
+    g.trace_x = graph_axis_value(g.window.xmin, g.window.xmax, real(0.5));
     const int preferred_index = trace_grid_index_for_x(g.trace_x);
     g.trace_grid_index = first_valid_trace_grid_index(preferred_index, g.trace_eq);
     g.trace_x = trace_grid_x_at(g.trace_grid_index);
@@ -4592,6 +5240,14 @@ void move_trace_horizontal(int direction) {
     }
     target_index = clamp_trace_grid_index(target_index);
     interval_index = clamp_trace_grid_index(interval_index);
+    // Several grid positions can round to the same real value in a very
+    // narrow window. Skip those positions so each arrow reaches the next
+    // representable point, or stops at the actual endpoint.
+    while (trace_grid_x_at(target_index) == g.trace_x &&
+           target_index > 0 && target_index < kTraceGridSteps) {
+        target_index += direction;
+        interval_index = direction > 0 ? target_index - 1 : target_index;
+    }
     const CalcReal next_grid = trace_grid_x_at(target_index);
     TracePoi poi{};
     CalcReal scan_from = g.trace_x;
@@ -4764,18 +5420,12 @@ void draw_trace_readouts(Display& display) {
 }
 
 CalcReal graph_grid_step(CalcReal min_value, CalcReal max_value) {
-    CalcReal range = max_value - min_value;
-    if (!std::isfinite(range) || range <= real(0.0)) {
-        return real(1.0);
-    }
-    CalcReal target = range / real(20.0);
-    if (target < real(1.0)) {
-        return real(1.0);
-    }
-    CalcReal base = real(1.0);
-    while (base * real(10.0) <= target) {
-        base *= real(10.0);
-    }
+    if (!graph_axis_valid(min_value, max_value)) return real(1.0);
+    const CalcReal range = max_value - min_value;
+    const CalcReal target = range / real(20.0);
+    if (target == real(0)) return std::numeric_limits<CalcReal>::denorm_min();
+    CalcReal base = std::pow(real(10), std::floor(std::log10(target)));
+    if (base == real(0)) base = std::numeric_limits<CalcReal>::denorm_min();
     CalcReal step = base;
     if (target > base * real(5.0)) {
         step = base * real(10.0);
@@ -4784,17 +5434,21 @@ CalcReal graph_grid_step(CalcReal min_value, CalcReal max_value) {
     } else if (target > base) {
         step = base * real(2.0);
     }
-    if (step < real(1.0)) {
-        return real(1.0);
-    }
-    return std::floor(step + real(0.5));
+    return step;
+}
+
+CalcReal first_grid_coordinate(CalcReal minimum, CalcReal step) {
+    // Avoid minimum/step overflow for a narrow window far from the origin.
+    const CalcReal remainder = std::fmod(minimum, step);
+    const CalcReal delta = remainder > real(0) ? step - remainder : -remainder;
+    return minimum + delta;
 }
 
 void format_grid_label(CalcReal value, char* out, std::size_t size) {
     if (out == nullptr || size == 0u) {
         return;
     }
-    std::snprintf(out, size, "%.0f", static_cast<double>(value));
+    format_number(value, out, size, 5);
 }
 
 bool grid_tick_value(CalcReal step, CalcReal min_value, CalcReal max_value, CalcReal& tick) {
@@ -4865,23 +5519,29 @@ void draw_axes(Display& display) {
     const Color grid = rgb565(210, 210, 210);
     const CalcReal x_step = graph_grid_step(g.window.xmin, g.window.xmax);
     const CalcReal y_step = graph_grid_step(g.window.ymin, g.window.ymax);
-    const CalcReal first_x = std::ceil(g.window.xmin / x_step) * x_step;
-    for (CalcReal x = first_x; x <= g.window.xmax + x_step * real(0.001); x += x_step) {
+    CalcReal x = first_grid_coordinate(g.window.xmin, x_step);
+    for (int tick = 0; tick < 64 && std::isfinite(x) && x <= g.window.xmax; ++tick) {
         if (std::fabs(x) < x_step * real(0.0001)) {
             x = real(0.0);
         }
         if (graph_to_plot_point(g.window, x, g.window.ymin, sx, sy) && sx >= 0 && sx < kLcdWidth) {
             draw_line(display, sx, kPlotTop, sx, kPlotBottom, grid);
         }
+        const CalcReal next = x + x_step;
+        if (!(next > x)) break;
+        x = next;
     }
-    const CalcReal first_y = std::ceil(g.window.ymin / y_step) * y_step;
-    for (CalcReal y = first_y; y <= g.window.ymax + y_step * real(0.001); y += y_step) {
+    CalcReal y = first_grid_coordinate(g.window.ymin, y_step);
+    for (int tick = 0; tick < 64 && std::isfinite(y) && y <= g.window.ymax; ++tick) {
         if (std::fabs(y) < y_step * real(0.0001)) {
             y = real(0.0);
         }
         if (graph_to_plot_point(g.window, g.window.xmin, y, sx, sy) && sy >= kPlotTop && sy <= kPlotBottom) {
             draw_line(display, 0, sy, kLcdWidth - 1, sy, grid);
         }
+        const CalcReal next = y + y_step;
+        if (!(next > y)) break;
+        y = next;
     }
     int ax0 = 0;
     int ay0 = 0;
@@ -5090,22 +5750,27 @@ void render_window(Display& display) {
     const char* labels[kWindowNumericRows] = {"XMIN", "XMAX", "YMIN", "YMAX", "TBLSTRT", "TBLSTEP"};
     for (int i = 0; i < kWindowNumericRows; ++i) {
         const int y = 22 + i * 18;
-        const Color bg = g.window_selection == i ? kLightGray : kWhite;
-        if (g.window_selection == i) {
+        const bool selected = g.window_selection == i;
+        const Color bg = selected ? kLightGray : kWhite;
+        if (selected) {
             fill_rect(display, 2, y - 2, kLcdWidth - 4, 15, kLightGray);
         }
         char label[10]{};
         std::size_t pos = 0;
         append_string(label, sizeof(label), pos, labels[i]);
         append_char(label, sizeof(label), pos, '=');
-        draw_text_scaled(display, 8, y, label, kTextScale, kBlack, bg);
+        int scroll = 0;
+        if (selected) ensure_cursor_visible(g.window_edit[i], g.window_edit_len[i], g.window_edit_cursor[i],
+                                            kLcdWidth - 110, scroll);
         draw_expression(display,
-                        104,
+                        104 - scroll,
                         y,
                         g.window_edit[i],
-                        g.window_selection == i ? g.window_edit_cursor[i] : -1,
+                        selected ? g.window_edit_cursor[i] : -1,
                         kBlack,
                         bg);
+        fill_rect(display, 0, y - 2, 104, 18, bg);
+        draw_text_scaled(display, 8, y, label, kTextScale, kBlack, bg);
     }
     const int mode_y = 22 + kWindowNumericRows * 18;
     draw_text_scaled(display, 8, mode_y, "TBLMODE=", kTextScale, kBlack, kWhite);
@@ -5130,12 +5795,11 @@ void table_cell_text(int row, int col, char* out, std::size_t size, int max_char
     out[0] = '\0';
     CalcReal x = real(0.0);
     if (g.table_auto) {
-        x = round_table_value(table_x_for_row(row));
+        x = table_x_for_row(row);
     } else {
         if (!table_manual_x_value(row, x)) {
             return;
         }
-        x = round_table_value(x);
     }
     if (col == 0) {
         format_table_value(x, out, size, max_chars);
@@ -5150,7 +5814,7 @@ void table_cell_text(int row, int col, char* out, std::size_t size, int max_char
         copy_string(out, size, "ERR");
         return;
     }
-    if (near_zero(result.imag) && !g.fraction_output) {
+    if (result.imag == 0 && !g.fraction_output) {
         format_table_value(result.value, out, size, max_chars);
     } else {
         format_result_value(result, out, size);
@@ -5192,7 +5856,12 @@ void render_table(Display& display) {
             ManualTableEntry* entry = find_manual_table_entry(row);
             const char* text = entry == nullptr ? "" : entry->text;
             const int cursor = x_selected && entry != nullptr ? entry->cursor : -1;
-            draw_expression(display, 4, y + 2, text, cursor, kBlack, x_bg);
+            int scroll = 0;
+            if (cursor >= 0) ensure_cursor_visible(text, entry->len, cursor, x_col_w - 10, scroll);
+            Display clipped = display;
+            clipped.height = y + row_h - 1;
+            draw_expression(clipped, 4 - scroll, y + 2, text, cursor, kBlack, x_bg);
+            draw_rect(display, 0, y, x_col_w, row_h, kGray);
         } else {
             char text[32]{};
             table_cell_text(row, 0, text, sizeof(text), (x_col_w - 6) / 8);
@@ -5212,25 +5881,89 @@ void render_table(Display& display) {
     }
 }
 
-void render_math_menu(Display& display) {
+void render_catalog(Display& display) {
     clear(display, kWhite);
-    title(display, "MATH");
+    title(display, "CATALOG");
+    if (g.second_active) draw_text(display, 240, 5, "2ND", kWhite, kBlue);
+    char position[16]{};
+    std::snprintf(position, sizeof(position), "%d/%d",
+                  g.catalog_match_count == 0 ? 0 : g.math_row + 1, g.catalog_match_count);
+    draw_text(display, kLcdWidth - kSupW * static_cast<int>(std::strlen(position)) - 5,
+              5, position, kWhite, kBlue);
+    fill_rect(display, 0, kTitleH, kLcdWidth, 22, kLightGray);
+    draw_text(display, 5, 26, "FIND:", kBlue, kLightGray);
+    draw_text_scaled(display, 48, 22, g.catalog_query, kTextScale, kBlack, kLightGray);
+    // A steady insertion mark avoids scheduling redraws for a static menu.
+    const int query_x = 48 + kTextW * static_cast<int>(std::strlen(g.catalog_query));
+    draw_line(display, query_x, 22, query_x, 36, kBlue);
+
+    ensure_math_selection_visible();
+    constexpr int list_y = 42;
+    for (int row = 0; row < kCatalogVisibleRows; ++row) {
+        const int index = g.math_first_row + row;
+        if (index >= g.catalog_match_count) break;
+        const CatalogEntry& entry = kCatalog[g_catalog_matches[index]];
+        const int y = list_y + row * 16;
+        const bool selected = index == g.math_row;
+        const Color bg = selected ? kBlue : kWhite;
+        const Color fg = selected ? kWhite : kBlack;
+        fill_rect(display, 0, y, kLcdWidth, 16, bg);
+        if (selected) draw_text_scaled(display, 7, y + 1, ">", kTextScale, fg, bg);
+        int constant_end = 0;
+        const int name_length = static_cast<int>(std::strlen(entry.name));
+        const char* constant = constant_label_at(entry.name, 0, name_length, constant_end);
+        draw_text_scaled(display, 24, y + 1, constant != nullptr && constant_end == name_length ?
+                         constant : entry.name, kTextScale, fg, bg);
+    }
+    if (g.catalog_match_count == 0) {
+        draw_text_scaled(display, 24, 65, "No matching commands", kTextScale, kBlack, kWhite);
+        draw_text(display, 24, 91, "DEL edits search; CLEAR returns", kBlue, kWhite);
+    } else {
+        const CatalogEntry& entry = kCatalog[g_catalog_matches[g.math_row]];
+        const char* help = entry.help == nullptr ? entry.item->help : entry.help;
+        const char* detail = entry.detail == nullptr ? entry.item->detail : entry.detail;
+        draw_line(display, 4, 190, kLcdWidth - 5, 190, kGray);
+        if (help != nullptr) {
+            int constant_end = 0;
+            const int help_length = static_cast<int>(std::strlen(help));
+            const char* constant = constant_label_at(help, 0, help_length, constant_end);
+            draw_text(display, 8, 194, constant != nullptr && constant_end == help_length ? constant : help, kBlue, kWhite);
+        }
+        if (g.catalog_insert_failed) {
+            draw_text(display, 8, 206, "Expression full; CLEAR to edit", kRed, kWhite);
+        } else if (detail != nullptr) {
+            draw_text(display, 8, 206, detail, kBlack, kWhite);
+        }
+    }
+    draw_text(display, 8, 218, "Letters filter  2ND digits  DEL erase", kBlue, kWhite);
+    draw_text(display, 8, 230, "L/R page  ENTER paste  CLEAR back", kBlue, kWhite);
+}
+
+void render_math_menu(Display& display) {
+    if (g.math_menu_kind == MathMenuKind::Catalog) {
+        render_catalog(display);
+        return;
+    }
+    clear(display, kWhite);
+    title(display, g.math_menu_kind == MathMenuKind::Distribution ? "DISTR" :
+                   g.math_menu_kind == MathMenuKind::Test ? "TEST" : "MATH");
     const int tab_y = kTitleH;
     const int tab_h = 16;
-    const int tab_w = kLcdWidth / kMathTabCount;
-    for (int i = 0; i < kMathTabCount; ++i) {
+    const int tab_w = kLcdWidth / math_tab_count();
+    for (int i = 0; i < math_tab_count(); ++i) {
         const int x = i * tab_w;
         const bool active = i == g.math_tab;
         fill_rect(display, x, tab_y, tab_w, tab_h, active ? kBlue : kLightGray);
         draw_rect(display, x, tab_y, tab_w, tab_h, kGray);
-        draw_text_scaled(display, x + 4, tab_y + 3, kMathTabs[i].title, 1, active ? kWhite : kBlack, active ? kBlue : kLightGray);
+        const MathMenuTab& tab = math_tab_at(i);
+        draw_text_scaled(display, x + 4, tab_y + 3, tab.title, 1, active ? kWhite : kBlack, active ? kBlue : kLightGray);
     }
 
     ensure_math_selection_visible();
     const MathMenuTab& tab = current_math_tab();
     const int row_h = 16;
     const int list_y = tab_y + tab_h + 2;
-    for (int row = 0; row < kMathVisibleRows; ++row) {
+    for (int row = 0; row < math_visible_rows(); ++row) {
         const int item_index = g.math_first_row + row;
         if (item_index >= tab.count) {
             break;
@@ -5239,16 +5972,26 @@ void render_math_menu(Display& display) {
         const int y = list_y + row * row_h;
         const bool selected = item_index == g.math_row;
         const Color bg = selected ? kBlue : kWhite;
-        const Color fg = selected ? kWhite : kBlack;
+        const Color fg = selected ? kWhite : (item.action == MathMenuAction::NoOp ? 0x630c : kBlack);
         fill_rect(display, 0, y, kLcdWidth, row_h, bg);
         char direct[3] = {item.direct, ':', '\0'};
         draw_text_scaled(display, 8, y + 1, direct, kTextScale, fg, bg);
         draw_text_scaled(display, 36, y + 1, item.label, kTextScale, fg, bg);
+        if (item.action == MathMenuAction::NoOp) draw_text(display, 280, y + 3, "N/A", fg, bg);
     }
+    const bool unavailable = tab.items[g.math_row].action == MathMenuAction::NoOp;
+    if (tab.items[g.math_row].help != nullptr) {
+        draw_line(display, 4, 199, kLcdWidth - 5, 199, kGray);
+        draw_text(display, 8, 202, tab.items[g.math_row].help, kBlue, kWhite);
+        if (tab.items[g.math_row].detail != nullptr)
+            draw_text(display, 8, 216, tab.items[g.math_row].detail, kBlack, kWhite);
+    }
+    draw_text(display, 8, 230, unavailable ? "Not implemented yet" :
+              (g.math_menu_kind != MathMenuKind::Math ? "L/R tabs   ENTER select   CLEAR back" : "ENTER select   CLEAR back"), kBlue, kWhite);
     if (g.math_first_row > 0) {
         draw_text_scaled(display, kLcdWidth - 12, list_y, "^", 1, kBlack, kWhite);
     }
-    if (g.math_first_row + kMathVisibleRows < tab.count) {
+    if (g.math_first_row + math_visible_rows() < tab.count) {
         draw_text_scaled(display, kLcdWidth - 12, kLcdHeight - 12, "v", 1, kBlack, kWhite);
     }
 }
@@ -5262,21 +6005,25 @@ void render_solver(Display& display) {
         const bool selected = g.solver_selection == row;
         const Color bg = selected ? kLightGray : kWhite;
         fill_rect(display, 0, row_y[row] - 2, kLcdWidth, row == 0 ? 34 : 18, bg);
-        draw_text_scaled(display, 8, row_y[row], labels[row], kTextScale, kBlack, bg);
         if (row == 0) {
             const int expr_x = 52 - g.solver_scroll_x;
             draw_expression(display, expr_x, row_y[row] - 2, g.solver_expr, selected ? g.solver_cursor : -1, kBlack, bg);
+            fill_rect(display, 0, row_y[row] - 2, 52, 34, bg);
         } else if (row == 1) {
             char text[2] = {g.solver_variable, '\0'};
             draw_text_scaled(display, 68, row_y[row], text, kTextScale, kBlack, bg);
         } else {
             const int value_row = row - 2;
-            draw_text_scaled(display, 92, row_y[row], g.solver_value[value_row], kTextScale, kBlack, bg);
+            constexpr int visible_chars = (kLcdWidth - 98) / kTextW;
+            const int cursor = g.solver_value_cursor[value_row];
+            const int start = selected && cursor > visible_chars ? cursor - visible_chars : 0;
+            draw_text_scaled(display, 92, row_y[row], g.solver_value[value_row] + start, kTextScale, kBlack, bg);
             if (selected && g.cursor_on) {
-                const int cx = 92 + g.solver_value_cursor[value_row] * kTextW;
+                const int cx = 92 + (cursor - start) * kTextW;
                 draw_line(display, cx, row_y[row], cx, row_y[row] + kTextH, kBlack);
             }
         }
+        draw_text_scaled(display, 8, row_y[row], labels[row], kTextScale, kBlack, bg);
     }
     if (g.solver_status[0] != '\0') {
         draw_text_scaled(display, 8, 166, g.solver_status, kTextScale, kBlue, kWhite);
@@ -5284,31 +6031,168 @@ void render_solver(Display& display) {
     draw_text_scaled(display, 8, 210, "ENTER SOLVES", kTextScale, kBlue, kWhite);
 }
 
+void stats_result_line(Display& display, int row, const char* label, CalcReal value, bool defined = true) {
+    const int y = 58 + row * 18;
+    const Color bg = (row % 2) == 0 ? rgb565(242, 245, 250) : kWhite;
+    fill_rect(display, 8, y - 3, 304, 18, bg);
+    draw_text(display, 14, y, label, rgb565(56, 69, 90), bg);
+    char text[32]{};
+    if (defined) format_value(value, text, sizeof(text));
+    else copy_string(text, sizeof(text), "undefined");
+    const int x = kLcdWidth - 14 - static_cast<int>(std::strlen(text)) * 8;
+    draw_text(display, x < 120 ? 120 : x, y, text, kBlack, bg);
+}
+
+void stats_onevar_page(Display& display, const OneVarStats& stats, bool summary) {
+    if (summary) {
+        stats_result_line(display, 0, "n", static_cast<CalcReal>(stats.count));
+        stats_result_line(display, 1, "Mean", stats.mean);
+        stats_result_line(display, 2, "Sum", stats.sum);
+        stats_result_line(display, 3, "Sum squares", stats.sum_squares);
+        stats_result_line(display, 4, "Sample SD", stats.sample_sd, stats.count > 1);
+        stats_result_line(display, 5, "Population SD", stats.population_sd);
+    } else {
+        stats_result_line(display, 0, "Minimum", stats.minimum);
+        stats_result_line(display, 1, "Q1", stats.q1);
+        stats_result_line(display, 2, "Median", stats.median);
+        stats_result_line(display, 3, "Q3", stats.q3);
+        stats_result_line(display, 4, "Maximum", stats.maximum);
+    }
+}
+
+void render_statistics(Display& display) {
+    StatisticsState& s = g.stats;
+    clear(display, kWhite);
+    title(display, "STATISTICS");
+    const char* tabs[] = {"LISTS", "1-VAR", "LINREG"};
+    for (int i = 0; i < 3; ++i) {
+        const Color bg = s.tab == i ? kBlue : rgb565(231, 236, 244);
+        fill_rect(display, i * 107, 20, 106, 16, bg);
+        draw_text(display, i * 107 + 22, 24, tabs[i], s.tab == i ? kWhite : kBlack, bg);
+    }
+    if (s.tab == 0) {
+        stats_keep_visible();
+        for (int col = 0; col < 3; ++col) {
+            const int index = s.first_list + col;
+            const int x = 32 + col * 96;
+            char label[20]{};
+            std::snprintf(label, sizeof(label), "L%d (%d)", index + 1, s.lists[index].count);
+            draw_text(display, x + 4, 42, label, index == s.list ? kBlue : kBlack, kWhite);
+            for (int row = 0; row < 8; ++row) {
+                const int item = s.first_row + row;
+                const int y = 55 + row * 16;
+                const bool selected = index == s.list && item == s.row;
+                const Color bg = selected ? kBlue : (row % 2 == 0 ? rgb565(241, 245, 250) : kWhite);
+                const Color fg = selected ? kWhite : kBlack;
+                fill_rect(display, x, y, 95, 15, bg);
+                char text[24]{};
+                if (item < s.lists[index].count) {
+                    format_table_value(s.lists[index].values[item], text, sizeof(text), 10);
+                } else if (item == s.lists[index].count) {
+                    copy_string(text, sizeof(text), item < kListCapacity ? "+" : "FULL");
+                }
+                draw_text(display, x + 4, y + 4, text, fg, bg);
+                if (col == 0 && item < kListCapacity) {
+                    std::snprintf(text, sizeof(text), "%d", item + 1);
+                    draw_text(display, 2, y + 4, text, kBlack, kWhite);
+                }
+            }
+        }
+        draw_line(display, 0, 186, 319, 186, kGray);
+        char label[16]{};
+        if (s.row >= kListCapacity) std::snprintf(label, sizeof(label), "L%d full", s.list + 1);
+        else std::snprintf(label, sizeof(label), "L%d(%d)", s.list + 1, s.row + 1);
+        draw_text(display, 4, 190, label, kBlue, kWhite);
+        if (s.editing) {
+            Display clipped = display;
+            clipped.height = 218;
+            draw_expression(clipped, kStatsEditorX - s.edit_scroll, 188, s.edit, s.edit_cursor, kBlack, kWhite);
+            fill_rect(display, 0, 187, kStatsEditorX - 2, 31, kWhite);
+            draw_text(display, 4, 190, label, kBlue, kWhite);
+            draw_text(display, 4, 228, "ENTER save  CLEAR cancel", kBlue, kWhite);
+        } else {
+            char value[32]{};
+            if (s.row < s.lists[s.list].count) format_value(s.lists[s.list].values[s.row], value, sizeof(value));
+            else copy_string(value, sizeof(value), s.row >= kListCapacity ? "Select a cell to edit" : "Type a new value");
+            draw_text(display, 72, 190, value, kBlack, kWhite);
+            draw_text(display, 4, 211, "ENTER edit  DEL remove", kBlack, kWhite);
+            draw_text(display, 4, 228, "Arrows select     STAT next tab", kBlue, kWhite);
+        }
+    } else if (!s.results) {
+        const int rows = s.tab == 1 ? 2 : 3;
+        const char* labels[] = {s.tab == 1 ? "DATA" : "X LIST", "Y LIST", "FREQ"};
+        for (int row = 0; row < rows; ++row) {
+            const int y = 57 + row * 34;
+            const bool freq = row == rows - 1;
+            const int chosen = freq ? s.frequency_list : (row == 0 ? s.x_list : s.y_list);
+            const Color bg = row == s.selection ? rgb565(222, 233, 252) : kWhite;
+            fill_rect(display, 8, y - 5, 304, 27, bg);
+            draw_text(display, 18, y + 3, freq ? "FREQUENCY" : labels[row], kBlack, bg);
+            char value[24]{};
+            if (chosen < 0) copy_string(value, sizeof(value), "1 each");
+            else std::snprintf(value, sizeof(value), "L%d (%d)", chosen + 1, s.lists[chosen].count);
+            draw_text(display, 174, y + 3, value, kBlue, bg);
+        }
+        draw_text(display, 12, 162, "Frequency is optional.", kBlack, kWhite);
+        draw_text(display, 12, 178, "Use 0 for one of each value.", kBlack, kWhite);
+        draw_text(display, 12, 211, "Arrows select lists  ENTER calculate", kBlue, kWhite);
+        draw_text(display, 12, 228, "STAT next tab     CLEAR lists", kBlue, kWhite);
+    } else {
+        char heading[40]{};
+        if (s.tab == 1) {
+            std::snprintf(heading, sizeof(heading), "L%d / %s  %d/2", s.x_list + 1,
+                          s.result_page == 0 ? "SUMMARY" : "QUARTILES", s.result_page + 1);
+            stats_onevar_page(display, s.one, s.result_page == 0);
+        } else {
+            std::snprintf(heading, sizeof(heading), "L%d,L%d / %s  %d/3", s.x_list + 1, s.y_list + 1,
+                          s.result_page == 0 ? "y=a*x+b" : (s.result_page == 1 ? "X SUMMARY" : "Y SUMMARY"), s.result_page + 1);
+            if (s.result_page == 0) {
+                stats_result_line(display, 0, "n", static_cast<CalcReal>(s.two.x.count));
+                stats_result_line(display, 1, "a (slope)", s.two.slope, s.two.regression_valid);
+                stats_result_line(display, 2, "b (intercept)", s.two.intercept, s.two.regression_valid);
+                stats_result_line(display, 3, "r", s.two.correlation, s.two.correlation_valid);
+                stats_result_line(display, 4, "r^2", s.two.r_squared, s.two.correlation_valid);
+                stats_result_line(display, 5, "Covariance", s.two.sample_covariance, s.two.x.count > 1);
+                stats_result_line(display, 6, "Sum xy", s.two.sum_products);
+            } else {
+                stats_onevar_page(display, s.result_page == 1 ? s.two.x : s.two.y, true);
+            }
+        }
+        draw_text(display, 10, 42, heading, kBlue, kWhite);
+        draw_text(display, 8, 211, s.tab == 2 ? "ENTER stores regression in Y1" : "Q1/Q3 exclude an odd middle value", kBlack, kWhite);
+        draw_text(display, 8, 228, "Arrows pages  CLEAR back  STAT tab", kBlue, kWhite);
+    }
+    if (s.status[0] != '\0') {
+        fill_rect(display, 0, 199, kLcdWidth, 23, kWhite);
+        draw_text(display, 4, 207, s.status, kRed, kWhite);
+    }
+}
+
 void render_settings(Display& display) {
     clear(display, kWhite);
     title(display, "SETTINGS");
-    const int row_y[2] = {24, 42};
-
-    draw_text_scaled(display, 8, row_y[0], "ANGLE:", kTextScale, kBlack, kWhite);
     const bool radians = !g.eval.degree_mode;
-    const Color radians_bg = g.settings_selection == 0 && radians ? kBlue : (radians ? kLightGray : kWhite);
-    const Color degrees_bg = g.settings_selection == 0 && !radians ? kBlue : (!radians ? kLightGray : kWhite);
-    draw_text_scaled(display, 78, row_y[0], "RADIANS", kTextScale, radians_bg == kBlue ? kWhite : kBlack, radians_bg);
-    draw_text_scaled(display, 166, row_y[0], "DEGREES", kTextScale, degrees_bg == kBlue ? kWhite : kBlack, degrees_bg);
-
-    draw_text_scaled(display, 8, row_y[1], "OUTPUT:", kTextScale, kBlack, kWhite);
     const bool decimal = !g.fraction_output;
-    const Color decimal_bg = g.settings_selection == 1 && decimal ? kBlue : (decimal ? kLightGray : kWhite);
-    const Color fraction_bg = g.settings_selection == 1 && !decimal ? kBlue : (!decimal ? kLightGray : kWhite);
-    draw_text_scaled(display, 86, row_y[1], "DECIMAL", kTextScale, decimal_bg == kBlue ? kWhite : kBlack, decimal_bg);
-    draw_text_scaled(display, 174, row_y[1], "FRACTION", kTextScale, fraction_bg == kBlue ? kWhite : kBlack, fraction_bg);
-#if defined(CALC_USE_FLOAT) && CALC_USE_FLOAT
-    draw_text_scaled(display, 8, 104, "REAL: FLOAT", kTextScale, kBlack, kWhite);
-#else
-    draw_text_scaled(display, 8, 104, "REAL: DOUBLE", kTextScale, kBlack, kWhite);
-#endif
-    draw_text_scaled(display, 8, 120, "DISPLAY: RGB565 320X240", kTextScale, kBlack, kWhite);
-    draw_text_scaled(display, 8, 144, "FIXED BUFFERS ENABLED", kTextScale, kGreen, kWhite);
+    const auto option = [&display](int x, int y, const char* label, bool chosen, bool active) {
+        const Color bg = chosen ? (active ? kBlue : kLightGray) : kWhite;
+        fill_rect(display, x, y, 144, 28, bg);
+        draw_rect(display, x, y, 144, 28, chosen ? kBlue : kGray);
+        const int width = static_cast<int>(std::strlen(label)) * kTextW;
+        draw_text_scaled(display, x + (144 - width) / 2, y + 7, label, kTextScale,
+                         chosen && active ? kWhite : kBlack, bg);
+    };
+    draw_text(display, 12, 28, g.settings_selection == 0 ? "> ANGLE UNIT" : "  ANGLE UNIT", kBlue, kWhite);
+    option(12, 45, "RADIANS", radians, g.settings_selection == 0);
+    option(164, 45, "DEGREES", !radians, g.settings_selection == 0);
+    draw_text(display, 12, 81, radians ? "sin(pi/2) = 1" : "sin(90) = 1", kBlack, kWhite);
+
+    draw_text(display, 12, 109, g.settings_selection == 1 ? "> RESULT FORMAT" : "  RESULT FORMAT", kBlue, kWhite);
+    option(12, 126, "DECIMAL", decimal, g.settings_selection == 1);
+    option(164, 126, "FRACTION", !decimal, g.settings_selection == 1);
+    draw_text(display, 12, 164, "Fractions and roots when available;", kBlack, kWhite);
+    draw_text(display, 12, 180, "otherwise a decimal approximation.", kBlack, kWhite);
+    draw_text(display, 12, 211, "UP/DOWN row  LEFT/RIGHT choice", kBlue, kWhite);
+    draw_text(display, 12, 228, "ENTER toggle  CLEAR home", kBlue, kWhite);
 }
 
 void render_about(Display& display) {
@@ -5317,6 +6201,280 @@ void render_about(Display& display) {
     draw_text_scaled(display, 8, 24, "RP2350 CALC MVP", kTextScale, kBlack, kWhite);
     draw_text_scaled(display, 8, 40, "PORTABLE CORE", kTextScale, kBlack, kWhite);
     draw_text_scaled(display, 8, 56, "DESKTOP EMULATOR HOST", kTextScale, kBlack, kWhite);
+}
+
+constexpr std::size_t kSessionHeaderSize = 24;
+constexpr std::uint16_t kSessionVersion = 1;
+constexpr char kSessionKey[] = "session-v1";
+constexpr std::uint8_t kSessionMagic[8] = {'R', 'P', 'C', 'A', 'L', 'C', 'S', 0};
+
+std::uint32_t session_word(std::size_t at, int bytes) {
+    std::uint32_t value = 0;
+    for (int i = 0; i < bytes; ++i) value |= static_cast<std::uint32_t>(g_session_record[at + i]) << (8 * i);
+    return value;
+}
+
+std::uint32_t session_checksum() {
+    std::uint32_t crc = 0xffffffffu;
+    for (std::size_t i = 0; i < kSessionSnapshotSize; ++i) {
+        if (i >= 20 && i < 24) continue;
+        crc ^= g_session_record[i];
+        for (int bit = 0; bit < 8; ++bit) crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
+    }
+    return ~crc;
+}
+
+// The same bounded field traversal writes, validates, then applies a record.
+// Validation never writes g, so a bad field near the end cannot partly restore
+// earlier fields. Only primitive IEEE representations are copied, never structs.
+struct SessionCodec {
+    bool writing;
+    bool applying;
+    bool valid = true;
+    bool changed = false;
+    std::size_t pos = kSessionHeaderSize;
+    std::size_t end;
+
+    SessionCodec(bool write, bool apply, std::size_t limit)
+        : writing(write), applying(apply), end(limit) {}
+
+    void put(std::size_t at, std::uint8_t value) {
+        if (at >= kSessionSnapshotSize) { valid = false; return; }
+        changed = changed || g_session_record[at] != value;
+        g_session_record[at] = value;
+    }
+
+    void put_word(std::size_t at, std::uint32_t value, int bytes) {
+        for (int i = 0; i < bytes; ++i) put(at + i, static_cast<std::uint8_t>(value >> (8 * i)));
+    }
+
+    std::uint64_t word(std::uint64_t value, int bytes) {
+        std::uint64_t decoded = 0;
+        for (int i = 0; i < bytes; ++i) {
+            if (pos >= end) { valid = false; return 0; }
+            if (writing) put(pos, static_cast<std::uint8_t>(value >> (8 * i)));
+            else decoded |= static_cast<std::uint64_t>(g_session_record[pos]) << (8 * i);
+            ++pos;
+        }
+        return writing ? value : decoded;
+    }
+
+    int small(int& field, int minimum, int maximum) {
+        const std::uint64_t encoded = word(writing ? static_cast<std::uint64_t>(field - minimum) : 0, 1);
+        const std::int64_t decoded = static_cast<std::int64_t>(encoded) + minimum;
+        if (decoded < minimum || decoded > maximum) { valid = false; return minimum; }
+        const int value = static_cast<int>(decoded);
+        if (applying) field = value;
+        return value;
+    }
+
+    int row(int& field, bool enabled = true) {
+        const std::uint32_t encoded = static_cast<std::uint32_t>(word(enabled ? static_cast<std::uint32_t>(field) : 0, 4));
+        const std::int64_t decoded = encoded <= 0x7fffffffu ? encoded : static_cast<std::int64_t>(encoded) - 0x100000000LL;
+        // Leave ample room for visible-row arithmetic and subsequent navigation.
+        if (decoded < -1000000000 || decoded > 1000000000 || (!enabled && decoded != 0)) {
+            valid = false;
+            return 0;
+        }
+        if (applying) field = static_cast<int>(decoded);
+        return static_cast<int>(decoded);
+    }
+
+    bool flag(bool& field, bool enabled = true) {
+        const std::uint64_t value = word(enabled && field ? 1 : 0, 1);
+        if (value > 1 || (!enabled && value != 0)) valid = false;
+        if (applying) field = value == 1;
+        return value == 1;
+    }
+
+    CalcReal number(CalcReal& field, bool enabled = true) {
+        static_assert(std::numeric_limits<CalcReal>::is_iec559, "Session format requires IEEE floating point");
+        CalcReal value = enabled ? field : real(0);
+        std::uint64_t bits = 0;
+        if (writing) {
+            if (sizeof(CalcReal) == 4) {
+                std::uint32_t narrow = 0;
+                std::memcpy(&narrow, &value, 4);
+                bits = narrow;
+            } else {
+                std::memcpy(&bits, &value, 8);
+            }
+        }
+        bits = word(bits, sizeof(CalcReal));
+        if (!writing) {
+            if (sizeof(CalcReal) == 4) {
+                const std::uint32_t narrow = static_cast<std::uint32_t>(bits);
+                std::memcpy(&value, &narrow, 4);
+            } else {
+                std::memcpy(&value, &bits, 8);
+            }
+        }
+        if (!std::isfinite(value) || (!enabled && bits != 0)) valid = false;
+        if (applying) field = value;
+        return value;
+    }
+
+    int text(char* field, std::size_t capacity, bool enabled = true) {
+        std::size_t length = 0;
+        if (writing && enabled) {
+            while (length < capacity && field[length] != '\0') ++length;
+            if (length >= capacity) { valid = false; length = 0; }
+        }
+        length = static_cast<std::size_t>(word(length, 1));
+        if (length >= capacity || (!enabled && length != 0)) { valid = false; length = 0; }
+        for (std::size_t i = 0; i + 1 < capacity; ++i) {
+            const auto ch = static_cast<std::uint8_t>(word(writing && i < length ? static_cast<unsigned char>(field[i]) : 0, 1));
+            if (i < length) {
+                if (!((ch >= 32 && ch <= 126) || ch == kAutoOpenParen || ch == kAutoCloseParen)) valid = false;
+            } else if (ch != 0) {
+                valid = false;
+            }
+            if (applying) field[i] = i < length ? static_cast<char>(ch) : '\0';
+        }
+        if (applying) field[length] = '\0';
+        return static_cast<int>(length);
+    }
+
+    int editor(char* field, std::size_t capacity, int& length, int& cursor, bool enabled = true) {
+        const int decoded_length = text(field, capacity, enabled);
+        int decoded_cursor = enabled ? cursor : 0;
+        small(decoded_cursor, 0, decoded_length);
+        if (applying) { length = decoded_length; cursor = decoded_cursor; }
+        return decoded_length;
+    }
+};
+
+void session_fields(SessionCodec& codec) {
+    for (int i = 0; i < 26; ++i) {
+        const bool present = codec.flag(g.eval.variable_valid[i]);
+        codec.number(g.eval.variables[i], present);
+        codec.number(g.eval.variable_imag[i], present);
+    }
+    codec.number(g.eval.ans);
+    codec.number(g.eval.ans_imag);
+    const auto rng = static_cast<std::uint32_t>(codec.word(g.eval.rng_state, 4));
+    if (codec.applying) g.eval.rng_state = rng;
+    codec.flag(g.eval.degree_mode);
+    codec.flag(g.fraction_output);
+
+    int screen = static_cast<int>(g.screen == Screen::MathMenu ? g.math_return_screen : g.screen);
+    codec.small(screen, 0, static_cast<int>(Screen::Statistics));
+    if (screen == static_cast<int>(Screen::MathMenu)) codec.valid = false;
+    if (codec.applying) g.screen = static_cast<Screen>(screen);
+    const int home_length = codec.editor(g.home_expr, sizeof(g.home_expr), g.home_len, g.home_cursor);
+    const int history_count = codec.small(g.history_count, 0, kHistoryCapacity);
+    for (int i = 0; i < kHistoryCapacity; ++i) {
+        codec.text(g.history[i].expression, sizeof(g.history[i].expression), i < history_count);
+        codec.text(g.history[i].result, sizeof(g.history[i].result), i < history_count);
+        codec.flag(g.history[i].error, i < history_count);
+    }
+    const int history_selection = codec.small(g.history_selection, -1, 2 * history_count - 1);
+    int edit_cursor = history_selection >= 0 ? g.edit_cursor_before_history : g.home_cursor;
+    codec.small(edit_cursor, 0, home_length);
+    if (codec.applying) g.edit_cursor_before_history = edit_cursor;
+
+    for (int i = 0; i < kMaxYEquations; ++i) codec.editor(g.y_expr[i], sizeof(g.y_expr[i]), g.y_len[i], g.y_cursor[i]);
+    codec.small(g.y_selection, 0, kMaxYEquations - 1);
+    const CalcReal xmin = codec.number(g.window.xmin);
+    const CalcReal xmax = codec.number(g.window.xmax);
+    const CalcReal ymin = codec.number(g.window.ymin);
+    const CalcReal ymax = codec.number(g.window.ymax);
+    if (!(xmax > xmin) || !(ymax > ymin) || !std::isfinite(xmax - xmin) || !std::isfinite(ymax - ymin)) codec.valid = false;
+    for (int i = 0; i < kWindowNumericRows; ++i) {
+        codec.editor(g.window_edit[i], sizeof(g.window_edit[i]), g.window_edit_len[i], g.window_edit_cursor[i]);
+    }
+    codec.small(g.window_selection, 0, kWindowRows - 1);
+    codec.small(g.settings_selection, 0, 1);
+    codec.flag(g.table_auto);
+    codec.number(g.table_start);
+    codec.number(g.table_step);  // Zero intentionally means unit step in the table.
+    codec.row(g.table_row);
+    codec.small(g.table_col, 0, kTableColumns - 1);
+    int manual_rows[kTableManualCapacity]{};
+    bool manual_used[kTableManualCapacity]{};
+    for (int i = 0; i < kTableManualCapacity; ++i) {
+        ManualTableEntry& entry = g.table_manual[i];
+        manual_used[i] = codec.flag(entry.used);
+        manual_rows[i] = codec.row(entry.row, manual_used[i]);
+        codec.editor(entry.text, sizeof(entry.text), entry.len, entry.cursor, manual_used[i]);
+        for (int j = 0; j < i; ++j) {
+            if (manual_used[i] && manual_used[j] && manual_rows[i] == manual_rows[j]) codec.valid = false;
+        }
+    }
+
+    int counts[kListCount]{};
+    for (int i = 0; i < kListCount; ++i) {
+        NumericList& list = g.stats.lists[i];
+        counts[i] = static_cast<int>(codec.word(list.count, 2));
+        if (counts[i] > kListCapacity) { codec.valid = false; counts[i] = 0; }
+        if (codec.applying) list.count = static_cast<std::uint16_t>(counts[i]);
+        for (int row = 0; row < kListCapacity; ++row) codec.number(list.values[row], row < counts[i]);
+    }
+    const int tab = codec.small(g.stats.tab, 0, 2);
+    const int list = codec.small(g.stats.list, 0, kListCount - 1);
+    const int row = codec.small(g.stats.row, 0, counts[list]);
+    codec.small(g.stats.selection, 0, tab == 1 ? 1 : 2);
+    codec.small(g.stats.x_list, 0, kListCount - 1);
+    codec.small(g.stats.y_list, 0, kListCount - 1);
+    codec.small(g.stats.frequency_list, -1, kListCount - 1);
+    const bool editing = codec.flag(g.stats.editing);
+    if (editing && (tab != 0 || row >= kListCapacity)) codec.valid = false;
+    codec.editor(g.stats.edit, sizeof(g.stats.edit), g.stats.edit_len, g.stats.edit_cursor, editing);
+
+    codec.editor(g.solver_expr, sizeof(g.solver_expr), g.solver_len, g.solver_cursor);
+    int variable = g.solver_variable;
+    codec.small(variable, 'A', 'Z');
+    if (codec.applying) g.solver_variable = static_cast<char>(variable);
+    for (int i = 0; i < kSolverValueRows; ++i) {
+        codec.editor(g.solver_value[i], sizeof(g.solver_value[i]), g.solver_value_len[i], g.solver_value_cursor[i]);
+    }
+    codec.small(g.solver_selection, 0, kSolverValueRows + 1);
+}
+
+void restore_session() {
+    g_session_saved = false;
+    g_session_incompatible = false;
+    g_session_status = PersistenceStatus::Unavailable;
+    const Storage& storage = g.platform->storage;
+    if (storage.read == nullptr) return;
+    if (!storage.read(storage.context, kSessionKey, g_session_record, sizeof(g_session_record))) {
+        g_session_status = PersistenceStatus::NoSnapshot;
+        return;
+    }
+    g_session_status = PersistenceStatus::InvalidSnapshot;
+    if (std::memcmp(g_session_record, kSessionMagic, sizeof(kSessionMagic)) != 0 ||
+        session_word(12, 4) != kSessionSnapshotSize || session_word(20, 4) != session_checksum()) return;
+    if (session_word(8, 2) != kSessionVersion || g_session_record[10] != sizeof(CalcReal)) {
+        g_session_incompatible = true;
+        g_session_status = PersistenceStatus::IncompatibleSnapshot;
+        return;
+    }
+    if (g_session_record[11] != 0) return;
+    const std::uint32_t payload = session_word(16, 4);
+    if (payload > kSessionSnapshotSize - kSessionHeaderSize) return;
+    const std::size_t end = kSessionHeaderSize + payload;
+    SessionCodec check(false, false, end);
+    session_fields(check);
+    if (!check.valid || check.pos != end) return;
+    for (std::size_t i = end; i < kSessionSnapshotSize; ++i) if (g_session_record[i] != 0) return;
+    SessionCodec apply(false, true, end);
+    session_fields(apply);
+    g_session_saved = true;
+    g_session_status = PersistenceStatus::Restored;
+    g_graph_sample_cache_valid = false;
+    g.y_first_row = g.y_selection >= 3 ? g.y_selection - 2 : 0;
+    ensure_table_selection_visible();
+    stats_keep_visible();
+    ensure_cursor_visible(g.home_expr, g.home_len, g.home_cursor, kLcdWidth - 26, g.home_expr_scroll_x);
+    if (g.stats.editing) ensure_cursor_visible(g.stats.edit, g.stats.edit_len, g.stats.edit_cursor, kStatsEditorWidth, g.stats.edit_scroll);
+    ensure_cursor_visible(g.solver_expr, g.solver_len, g.solver_cursor, kLcdWidth - 58, g.solver_scroll_x);
+}
+
+bool has_visible_cursor() {
+    return g.screen == Screen::Home || g.screen == Screen::YEquals || g.screen == Screen::Window ||
+        g.screen == Screen::Solver || (g.screen == Screen::Statistics && g.stats.editing) ||
+        (g.screen == Screen::Graph && g.trace_active) ||
+        (g.screen == Screen::Table && !g.table_auto && g.table_col == 0);
 }
 
 }  // namespace
@@ -5355,8 +6513,44 @@ void calc_init(Platform& platform) {
     g.math_tab = 0;
     g.math_row = 0;
     g.math_first_row = 0;
+    g.stats.y_list = 1;
+    g.stats.frequency_list = -1;
     init_solver_fields();
     g.last_tick_ms = millis();
+    g_graph_sample_cache_valid = false;
+    restore_session();
+}
+
+PersistenceStatus calc_save_state() {
+    if (g_session_incompatible) return g_session_status = PersistenceStatus::IncompatibleSnapshot;
+    if (g.platform == nullptr || g.platform->storage.write == nullptr) return g_session_status = PersistenceStatus::Unavailable;
+    SessionCodec codec(true, false, kSessionSnapshotSize);
+    session_fields(codec);
+    const std::size_t payload = codec.pos - kSessionHeaderSize;
+    for (std::size_t i = 0; i < sizeof(kSessionMagic); ++i) codec.put(i, kSessionMagic[i]);
+    codec.put_word(8, kSessionVersion, 2);
+    codec.put(10, sizeof(CalcReal));
+    codec.put(11, 0);
+    codec.put_word(12, kSessionSnapshotSize, 4);
+    codec.put_word(16, static_cast<std::uint32_t>(payload), 4);
+    while (codec.pos < kSessionSnapshotSize) codec.put(codec.pos++, 0);
+    codec.put_word(20, session_checksum(), 4);
+    if (!codec.valid) {
+        g_session_saved = false;
+        return g_session_status = PersistenceStatus::InvalidState;
+    }
+    if (g_session_saved && !codec.changed) return g_session_status = PersistenceStatus::Unchanged;
+    g_session_saved = false;
+    const Storage& storage = g.platform->storage;
+    if (!storage.write(storage.context, kSessionKey, g_session_record, sizeof(g_session_record))) {
+        return g_session_status = PersistenceStatus::WriteFailed;
+    }
+    g_session_saved = true;
+    return g_session_status = PersistenceStatus::Saved;
+}
+
+PersistenceStatus calc_persistence_status() {
+    return g_session_status;
 }
 
 void calc_tick() {
@@ -5364,8 +6558,7 @@ void calc_tick() {
     if (now - g.last_tick_ms >= 500u) {
         g.cursor_on = !g.cursor_on;
         g.last_tick_ms = now;
-        if (g.screen == Screen::Home || g.screen == Screen::YEquals || g.screen == Screen::Window ||
-            g.screen == Screen::Solver || (g.screen == Screen::Graph && g.trace_active)) {
+        if (has_visible_cursor()) {
             g.render_dirty = true;
         }
     }
@@ -5373,11 +6566,34 @@ void calc_tick() {
 
 void calc_key_down(Key key) {
     g.render_dirty = true;
+    g.cursor_on = true;
+    g.last_tick_ms = millis();
+    const bool open_distribution = g.second_active && key == Key::Vars;
+    const bool open_test = g.second_active && key == Key::Math;
+    const bool open_catalog = g.second_active && key == Key::Digit0;
+    const bool second_key_active = g.second_active;
     key = translate_layer_key(key);
     if (key == Key::None) {
         return;
     }
     g.last_key = key;
+    if (open_distribution || open_test || open_catalog) {
+        if (g.screen == Screen::Statistics && g.stats.tab == 0 && g.stats.row >= kListCapacity) {
+            copy_string(g.stats.status, sizeof(g.stats.status), "List full; select a cell to edit");
+        } else {
+            open_math_menu(open_catalog ? MathMenuKind::Catalog :
+                           open_test ? MathMenuKind::Test : MathMenuKind::Distribution);
+        }
+        return;
+    }
+    if (g.screen == Screen::MathMenu && g.math_menu_kind == MathMenuKind::Catalog) {
+        // Physical keys use their alpha legends automatically in Catalog.
+        // Desktop LetterA..Z keys already have their semantic identity. A
+        // one-shot 2ND bypasses alpha mapping for digits such as chi2cdf's 2.
+        if (!second_key_active) key = alpha_key(key);
+        g.last_key = key;
+        if (handle_catalog_key(key)) return;
+    }
     handle_global_key(key);
     switch (g.screen) {
         case Screen::Home: handle_home_key(key); break;
@@ -5388,6 +6604,7 @@ void calc_key_down(Key key) {
         case Screen::Settings: handle_settings_key(key); break;
         case Screen::MathMenu: handle_math_menu_key(key); break;
         case Screen::Solver: handle_solver_key(key); break;
+        case Screen::Statistics: handle_statistics_key(key); break;
         case Screen::About:
             if (key == Key::Enter || key == Key::Clear) {
                 g.screen = Screen::Home;
@@ -5400,6 +6617,13 @@ void calc_key_up(Key) {}
 
 bool calc_needs_render() {
     return g.render_dirty;
+}
+
+std::uint32_t calc_millis_until_tick() {
+    if (g.render_dirty) return 0;
+    if (!has_visible_cursor()) return UINT32_MAX;
+    const std::uint32_t elapsed = millis() - g.last_tick_ms;
+    return elapsed >= 500 ? 0 : 500 - elapsed;
 }
 
 int calc_debug_last_graph_evaluations() {
@@ -5420,6 +6644,7 @@ void calc_render() {
         case Screen::Settings: render_settings(display); break;
         case Screen::MathMenu: render_math_menu(display); break;
         case Screen::Solver: render_solver(display); break;
+        case Screen::Statistics: render_statistics(display); break;
         case Screen::About: render_about(display); break;
     }
     g.render_dirty = false;
@@ -5434,7 +6659,9 @@ bool calc_debug_layout_expression(const char* expression, LayoutDebugInfo& info)
         expression = "";
     }
     const int len = static_cast<int>(std::strlen(expression));
+    LayoutNode nodes[kMaxLayoutNodes]{};
     LayoutContext layout{};
+    layout.nodes = nodes;
     const ExprBox box = measure_expression_range_impl(expression, 0, len, false, &layout, CursorRegion::Main);
     emit_anchors_range(layout, 0, box.ascent, expression, 0, len, false, CursorRegion::Main);
     info.width = box.w;
@@ -5507,6 +6734,18 @@ bool calc_debug_angle_degrees() {
 
 bool calc_debug_fraction_output() {
     return g.fraction_output;
+}
+
+const NumericList* calc_debug_list(int index) {
+    return index >= 0 && index < kListCount ? &g.stats.lists[index] : nullptr;
+}
+
+const char* calc_debug_stats_status() {
+    return g.stats.status;
+}
+
+bool calc_debug_stats_results() {
+    return g.stats.results;
 }
 
 }  // namespace calc

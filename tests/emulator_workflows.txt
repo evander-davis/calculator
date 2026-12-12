@@ -1,0 +1,196 @@
+# Smoke test the actual desktop entry points. Numerical output is asserted by
+# the portable suites; these frames make the corresponding user paths visible.
+screenshot workflow-00-ready.ppm
+host KP2
+host Shift+=
+host KP3
+expect expression 2+3
+key Enter
+expect expression
+key Second Square
+expect layer none
+text 2
+key RParen Enter
+screenshot workflow-01-history.ppm
+key Stat
+expect screen Statistics
+text 1
+key Enter
+text 2
+key Enter
+text 3
+key Enter Right
+text 3
+key Enter
+text 5
+key Enter
+text 7
+key Enter
+screenshot workflow-02-lists.ppm
+key Stat Enter
+screenshot workflow-03-summary.ppm
+key Down
+screenshot workflow-04-quartiles.ppm
+key Stat Enter
+screenshot workflow-05-regression.ppm
+key Enter Graph
+expect screen Graph
+screenshot workflow-06-model.ppm
+key Table
+expect screen Table
+screenshot workflow-07-table.ppm
+key Mode
+expect screen Settings
+screenshot workflow-08-mode.ppm
+key Home
+expect screen Home
+text 42
+key Math Right Right Digit6
+expect screen MathMenu
+screenshot workflow-09-unavailable.ppm
+key Clear
+expect screen Home
+expect expression 42
+key Clear Digit1 Fraction Digit2
+expect expression (1)/(2)
+screenshot workflow-10-fraction.ppm
+key Enter
+key Digit2 Divide Fraction Digit3 Down Digit4
+expect expression 2/((3)/(4))
+screenshot workflow-11-divisor.ppm
+key Enter
+text sum(sum(1,X,1,10000),X,1,10000)
+key Enter
+expect expression SUM(SUM(1,X,1,10000),X,1,10000)
+screenshot workflow-12-work-limit.ppm
+key Clear
+text 2+3
+key Enter
+screenshot workflow-13-recovery.ppm
+key Second Vars
+expect screen MathMenu
+screenshot workflow-14-distr-continuous.ppm
+key Down
+screenshot workflow-15-distr-cdf-help.ppm
+key Clear
+expect screen Home
+expect expression
+key Second Vars Right
+screenshot workflow-16-distr-discrete.ppm
+key Digit3
+expect expression invBinom(,,)
+key Dot Digit9 Digit5 Right Digit1 Digit0 Right Dot Digit5
+expect expression invBinom(.95,10,.5)
+screenshot workflow-17-distr-arguments.ppm
+key Enter
+expect expression
+screenshot workflow-18-distr-result.ppm
+key Second Math
+expect screen MathMenu
+screenshot workflow-19-test-menu.ppm
+key Right
+screenshot workflow-20-logic-menu.ppm
+key Clear
+text 2
+key Second Math Digit5 Digit3
+expect expression 2<3
+key Enter
+expect expression
+key Math Down Down Down Down Down Down Down Down Down Down Down
+screenshot workflow-21-piecewise-help.ppm
+key Enter Digit1 Divide X Right X Second Math Digit2 Digit0 Right Digit0 Right Digit1
+expect expression piecewise(1/X,X!=0,0,1)
+screenshot workflow-22-piecewise-arguments.ppm
+key Enter
+expect expression
+screenshot workflow-23-piecewise-result.ppm
+key Math Down Down Down Down Down Down Down Down
+screenshot workflow-24-integral-help.ppm
+key Enter X Multiply X Right X Right Digit0 Right Digit1
+expect expression fnInt(X*X,X,0,1)
+screenshot workflow-25-integral-arguments.ppm
+key Enter
+expect expression
+screenshot workflow-26-integral-result.ppm
+key Math Down Down Down Down Down Down Down
+screenshot workflow-27-derivative-help.ppm
+key Enter X Multiply X Right X Right Digit3 Comma Dot Digit1
+expect expression nDeriv(X*X,X,3,.1)
+screenshot workflow-28-derivative-arguments.ppm
+key Enter
+expect expression
+screenshot workflow-29-derivative-result.ppm
+key Math Down Down Down Down Down
+screenshot workflow-30-minimum-help.ppm
+key Enter LParen X Subtract Digit2 RParen Multiply LParen X Subtract Digit2 RParen Add Digit7 Right X Right Digit0 Right Digit4 Comma Dot Digit0 Digit0 Digit1
+expect expression fMin((X-2)*(X-2)+7,X,0,4,.001)
+screenshot workflow-31-minimum-arguments.ppm
+key Enter
+expect expression
+screenshot workflow-32-minimum-result.ppm
+key Math Down Down Down Down Down Down
+screenshot workflow-33-maximum-help.ppm
+key Enter Digit7 Subtract LParen X Subtract Digit2 RParen Multiply LParen X Subtract Digit2 RParen Right X Right Digit0 Right Digit4 Comma Dot Digit0 Digit0 Digit1
+expect expression fMax(7-(X-2)*(X-2),X,0,4,.001)
+screenshot workflow-34-maximum-arguments.ppm
+key Enter
+expect expression
+screenshot workflow-35-maximum-result.ppm
+key Second Digit0
+expect screen MathMenu
+screenshot workflow-36-catalog.ppm
+host n
+host o
+host r
+host m
+host a
+host l
+key Down
+screenshot workflow-37-catalog-search.ppm
+key Enter Digit0
+expect screen Home
+expect expression normalpdf(0,0,1)
+screenshot workflow-38-catalog-arguments.ppm
+key Enter
+expect expression
+screenshot workflow-39-catalog-result.ppm
+key Second Digit0 LetterZ LetterZ Enter
+expect screen MathMenu
+expect expression
+screenshot workflow-40-catalog-empty.ppm
+key Clear
+expect screen Home
+key Digit5 Store Alpha Sin Enter
+expect expression
+key LetterE Add ConstE
+expect expression E+e
+key Enter
+expect expression
+screenshot workflow-41-e-variable.ppm
+key Math Digit9 LetterE Right LetterE Right Digit0 Right Digit1 Enter
+expect expression
+screenshot workflow-42-e-integral.ppm
+key Second Digit0
+host s
+host i
+host n
+host h
+key Down
+screenshot workflow-43-hyperbolic-search.ppm
+key Enter Digit1
+expect expression sinh(1)
+screenshot workflow-44-hyperbolic-argument.ppm
+key Enter
+expect expression
+screenshot workflow-45-hyperbolic-result.ppm
+key Second Digit0 LetterA LetterT LetterA LetterN LetterH
+screenshot workflow-46-hyperbolic-domain-help.ppm
+key Enter Dot Digit5 Enter
+expect expression
+screenshot workflow-47-hyperbolic-inverse-result.ppm
+key Pi Multiply ConstE Add Imaginary
+expect expression pi*e+i
+screenshot workflow-48-font-constants.ppm
+key Enter
+expect expression
+screenshot workflow-49-font-constants-history.ppm

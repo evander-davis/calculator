@@ -124,7 +124,8 @@ enum class Screen : std::uint8_t {
     About,
     Table,
     MathMenu,
-    Solver
+    Solver,
+    Statistics
 };
 
 struct Display {
@@ -161,6 +162,20 @@ struct Platform {
     Logger logger;
 };
 
+enum class PersistenceStatus : std::uint8_t {
+    Unavailable,
+    NoSnapshot,
+    InvalidSnapshot,
+    InvalidState,
+    IncompatibleSnapshot,
+    Restored,
+    Unchanged,
+    Saved,
+    WriteFailed
+};
+
+constexpr std::size_t kSessionSnapshotSize = 12288;
+
 struct GraphWindow {
     CalcReal xmin;
     CalcReal xmax;
@@ -180,7 +195,9 @@ enum class EvalError : std::uint8_t {
     DivideByZero,
     Domain,
     Overflow,
-    Assignment
+    Assignment,
+    WorkLimit,
+    NoConvergence
 };
 
 struct EvalContext {
@@ -229,6 +246,11 @@ void set_pixel(Display& display, int x, int y, Color color);
 void draw_line(Display& display, int x0, int y0, int x1, int y1, Color color);
 void draw_rect(Display& display, int x, int y, int w, int h, Color color);
 void fill_rect(Display& display, int x, int y, int w, int h, Color color);
+// Draw one Unicode glyph. Unknown characters use the visible question-mark glyph.
+// Sizes retain the fixed 12x14 (scale >= 2) and 8x10 cell contracts.
+void draw_glyph(Display& display, int x, int y, char32_t ch, int scale, Color fg, Color bg);
+// UTF-8 text width in pixels; for multiline text, return the longest line.
+int measure_text_width(const char* text, int scale = 1);
 void draw_text(Display& display, int x, int y, const char* text, Color fg, Color bg);
 void draw_text_scaled(Display& display, int x, int y, const char* text, int scale, Color fg, Color bg);
 
@@ -247,10 +269,18 @@ CalcReal screen_to_graph_x(const GraphWindow& window, int sx);
 CalcReal screen_to_graph_y(const GraphWindow& window, int sy);
 
 void calc_init(Platform& platform);
+// Initialization restores "session-v1" when storage is available. The explicit
+// save is allocation-free, skips unchanged records, and retries failed writes.
+// Unsupported versions/precision leave defaults and block saves for that session.
+PersistenceStatus calc_save_state();
+PersistenceStatus calc_persistence_status();
 void calc_tick();
 void calc_key_down(Key key);
 void calc_key_up(Key key);
 bool calc_needs_render();
+// Time until visible work is due: 0 means dirty, UINT32_MAX means no timer is
+// needed. Hosts can sleep until this deadline or the next input event.
+std::uint32_t calc_millis_until_tick();
 void calc_render();
 int calc_debug_last_graph_evaluations();
 Screen calc_screen();

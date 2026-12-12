@@ -1,6 +1,7 @@
 #include "calc/calculator.hpp"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -262,7 +263,14 @@ void test_cursor_and_navigation(const std::filesystem::path& out_dir) {
     h.init();
     auto empty_home = h.render();
     save_screenshot(out_dir / "00_empty_home_no_base_placeholder", empty_home);
-    check(non_white_count(empty_home) < 120, "empty base-level input has no dotted placeholder box");
+    int input_pixels = 0;
+    for (int y = 188; y < calc::kLcdHeight; ++y) {
+        for (int x = 0; x < calc::kLcdWidth; ++x) {
+            if (empty_home[y * calc::kLcdWidth + x] != kWhite) ++input_pixels;
+        }
+    }
+    check(input_pixels < 120, "empty base-level input has no dotted placeholder box");
+    check(non_white_count(empty_home) > 120, "empty home offers visible function and graph guidance");
 
     calc::calc_debug_set_home_expression("3^2+5", 2);
     auto exponent_cursor = h.render();
@@ -471,6 +479,506 @@ void test_tall_history_and_nested_input(const std::filesystem::path& out_dir) {
     check(edge_is_clean(exponent_in_fraction), "exponent and sqrt inside fraction do not draw on LCD edge pixels");
 }
 
+void test_distribution_menu(const std::filesystem::path& out_dir) {
+    Harness h;
+    h.init();
+    h.press(calc::Key::Second);
+    h.press(calc::Key::Vars);
+    check(calc::calc_screen() == calc::Screen::MathMenu, "2ND VARS opens DISTR");
+    const Frame continuous = h.render();
+    save_screenshot(out_dir / "25_distribution_continuous", continuous);
+    h.press(calc::Key::Down);
+    const Frame cdf = h.render();
+    save_screenshot(out_dir / "26_distribution_cdf_help", cdf);
+    check(changed_pixels(continuous, cdf) > 100, "distribution selection updates visible argument help");
+    h.press(calc::Key::Right);
+    save_screenshot(out_dir / "27_distribution_discrete", h.render());
+    h.press(calc::Key::Digit3);
+    check(calc::calc_screen() == calc::Screen::Home &&
+              std::strcmp(calc::calc_debug_home_expression(), "invBinom(,,)") == 0 &&
+              calc::calc_debug_home_cursor() == 9,
+          "inverse binomial menu inserts area-first template at first argument");
+    h.press(calc::Key::Dot);
+    h.press(calc::Key::Digit9);
+    h.press(calc::Key::Digit5);
+    h.press(calc::Key::Right);
+    h.press(calc::Key::Digit1);
+    h.press(calc::Key::Digit0);
+    h.press(calc::Key::Right);
+    h.press(calc::Key::Dot);
+    h.press(calc::Key::Digit5);
+    const Frame expression = h.render();
+    save_screenshot(out_dir / "28_distribution_arguments", expression);
+    check(std::strcmp(calc::calc_debug_home_expression(), "invBinom(.95,10,.5)") == 0,
+          "distribution slots fill through calculator keys");
+    check(changed_pixels(expression, h.render_cursor_off()) >= 6, "distribution argument cursor is visible");
+    h.press(calc::Key::Enter);
+    check(calc::calc_debug_home_expression()[0] == '\0', "distribution UI expression evaluates successfully");
+    save_screenshot(out_dir / "29_distribution_result", h.render());
+
+    // All displayed templates place the cursor at the first argument and
+    // preserve the existing physical-key routes.
+    const char* continuous_names[] = {"normalpdf(", "normalcdf(", "invNorm(", "tpdf(", "tcdf(",
+                                      "invT(", "chi2pdf(", "chi2cdf(", "Fpdf(", "Fcdf("};
+    const char* discrete_names[] = {"binompdf(", "binomcdf(", "invBinom(", "poissonpdf(",
+                                    "poissoncdf(", "geometpdf(", "geometcdf("};
+    for (int tab = 0; tab < 2; ++tab) {
+        const int count = tab == 0 ? 10 : 7;
+        for (int row = 0; row < count; ++row) {
+            h.init();
+            h.press(calc::Key::Second);
+            h.press(calc::Key::Vars);
+            if (tab == 1) h.press(calc::Key::Right);
+            for (int move = 0; move < row; ++move) h.press(calc::Key::Down);
+            h.press(calc::Key::Enter);
+            const char* prefix = tab == 0 ? continuous_names[row] : discrete_names[row];
+            check(std::strncmp(calc::calc_debug_home_expression(), prefix, std::strlen(prefix)) == 0 &&
+                      calc::calc_debug_home_cursor() == static_cast<int>(std::strlen(prefix)),
+                  "distribution menu template cursor starts at first argument");
+        }
+    }
+}
+
+void test_solver_result_status(const std::filesystem::path& out_dir) {
+    Harness h;
+    h.init();
+    h.press(calc::Key::Math);
+    h.press(calc::Key::Alpha);
+    h.press(calc::Key::Program);
+    h.press(calc::Key::X);
+    h.press(calc::Key::Subtract);
+    h.press(calc::Key::Digit2);
+    h.press(calc::Key::Enter);
+    const Frame solved = h.render();
+    save_screenshot(out_dir / "30_solver_result", solved);
+    h.press(calc::Key::Back);
+    h.press(calc::Key::Digit3);
+    const Frame edited = h.render();
+    save_screenshot(out_dir / "31_solver_result_invalidated", edited);
+    bool changed = false;
+    for (int y = 164; y < 184; ++y) {
+        for (int x = 0; x < calc::kLcdWidth; ++x) {
+            changed = changed || solved[y * calc::kLcdWidth + x] != edited[y * calc::kLcdWidth + x];
+        }
+    }
+    check(changed, "editing a solved equation removes its old visible result");
+    h.press(calc::Key::Enter);
+    save_screenshot(out_dir / "32_solver_updated_result", h.render());
+    h.press(calc::Key::Home);
+    h.press(calc::Key::Ans);
+    h.press(calc::Key::Enter);
+    h.press(calc::Key::Up);
+    h.press(calc::Key::Enter);
+    check(std::strcmp(calc::calc_debug_home_expression(), "3") == 0,
+          "solving the changed equation publishes only the updated result");
+}
+
+void test_piecewise_and_test_menu(const std::filesystem::path& out_dir) {
+    Harness h;
+    h.init();
+    h.press(calc::Key::Digit2);
+    h.press(calc::Key::Second);
+    h.press(calc::Key::Math);
+    check(calc::calc_screen() == calc::Screen::MathMenu, "2ND MATH opens TEST");
+    save_screenshot(out_dir / "33_test_menu", h.render());
+    h.press(calc::Key::Right);
+    save_screenshot(out_dir / "34_logic_menu", h.render());
+    h.press(calc::Key::Left);
+    h.press(calc::Key::Digit5);
+    h.press(calc::Key::Digit3);
+    check(std::strcmp(calc::calc_debug_home_expression(), "2<3") == 0,
+          "TEST inserts a comparison without replacing the pending expression");
+    h.press(calc::Key::Enter);
+    check(calc::calc_debug_home_expression()[0] == '\0', "physical TEST comparison evaluates");
+
+    h.press(calc::Key::Math);
+    for (int i = 0; i < 11; ++i) h.press(calc::Key::Down);
+    save_screenshot(out_dir / "35_piecewise_help", h.render());
+    h.press(calc::Key::Enter);
+    h.press(calc::Key::Digit1);
+    h.press(calc::Key::Divide);
+    h.press(calc::Key::X);
+    h.press(calc::Key::Right);
+    h.press(calc::Key::X);
+    h.press(calc::Key::Second);
+    h.press(calc::Key::Math);
+    h.press(calc::Key::Digit2);
+    h.press(calc::Key::Digit0);
+    h.press(calc::Key::Right);
+    h.press(calc::Key::Digit0);
+    h.press(calc::Key::Right);
+    h.press(calc::Key::Digit1);
+    check(std::strcmp(calc::calc_debug_home_expression(), "piecewise(1/X,X!=0,0,1)") == 0,
+          "piecewise values and tests fill through physical keys");
+    const Frame expression = h.render();
+    save_screenshot(out_dir / "36_piecewise_arguments", expression);
+    check(changed_pixels(expression, h.render_cursor_off()) >= 6,
+          "piecewise last condition retains a visible insertion cursor");
+    h.press(calc::Key::Enter);
+    check(calc::calc_debug_home_expression()[0] == '\0',
+          "piecewise skips the unselected divide-by-zero branch at X=0");
+    save_screenshot(out_dir / "37_piecewise_result", h.render());
+    h.press(calc::Key::Ans);
+    h.press(calc::Key::Enter);
+    h.press(calc::Key::Up);
+    h.press(calc::Key::Enter);
+    check(std::strcmp(calc::calc_debug_home_expression(), "0") == 0,
+          "piecewise returns the chosen branch value for reuse");
+}
+
+void test_integral_entry(const std::filesystem::path& out_dir) {
+    Harness h;
+    h.init();
+    h.press(calc::Key::Math);
+    for (int i = 0; i < 8; ++i) h.press(calc::Key::Down);
+    save_screenshot(out_dir / "38_integral_help", h.render());
+    h.press(calc::Key::Enter);
+    h.press(calc::Key::X);
+    h.press(calc::Key::Multiply);
+    h.press(calc::Key::X);
+    h.press(calc::Key::Right);
+    h.press(calc::Key::X);
+    h.press(calc::Key::Right);
+    h.press(calc::Key::Digit0);
+    h.press(calc::Key::Right);
+    h.press(calc::Key::Digit1);
+    check(std::strcmp(calc::calc_debug_home_expression(), "fnInt(X*X,X,0,1)") == 0,
+          "integral expression, variable and bounds fill through physical keys");
+    const Frame expression = h.render();
+    save_screenshot(out_dir / "39_integral_arguments", expression);
+    check(changed_pixels(expression, h.render_cursor_off()) >= 6,
+          "integral upper-bound cursor remains visible");
+    h.press(calc::Key::Enter);
+    check(calc::calc_debug_home_expression()[0] == '\0', "integral UI expression evaluates");
+    save_screenshot(out_dir / "40_integral_result", h.render());
+    h.press(calc::Key::Ans);
+    h.press(calc::Key::Enter);
+    h.press(calc::Key::Up);
+    h.press(calc::Key::Enter);
+    calc::EvalContext context{};
+    calc::eval_context_init(context);
+    const calc::EvalResult result = calc::evaluate_expression(calc::calc_debug_home_expression(), context);
+    check(result.ok && result.imag == 0 &&
+              std::fabs(result.value - calc::CalcReal(1) / 3) < calc::CalcReal(1e-6),
+          "integral result can be recalled as an accurate reusable number");
+}
+
+void test_derivative_entry(const std::filesystem::path& out_dir) {
+    Harness h;
+    h.init();
+    h.press(calc::Key::Math);
+    for (int i = 0; i < 7; ++i) h.press(calc::Key::Down);
+    save_screenshot(out_dir / "41_derivative_help", h.render());
+    h.press(calc::Key::Enter);
+    h.press(calc::Key::X);
+    h.press(calc::Key::Multiply);
+    h.press(calc::Key::X);
+    h.press(calc::Key::Right);
+    h.press(calc::Key::X);
+    h.press(calc::Key::Right);
+    h.press(calc::Key::Digit3);
+    h.press(calc::Key::Comma);
+    h.press(calc::Key::Dot);
+    h.press(calc::Key::Digit1);
+    check(std::strcmp(calc::calc_debug_home_expression(), "nDeriv(X*X,X,3,.1)") == 0,
+          "derivative optional step can be entered with physical keys");
+    const Frame expression = h.render();
+    save_screenshot(out_dir / "42_derivative_arguments", expression);
+    check(changed_pixels(expression, h.render_cursor_off()) >= 6,
+          "derivative optional-step cursor remains visible");
+    h.press(calc::Key::Enter);
+    check(calc::calc_debug_home_expression()[0] == '\0', "fixed-step derivative evaluates");
+    save_screenshot(out_dir / "43_derivative_result", h.render());
+    h.press(calc::Key::Ans);
+    h.press(calc::Key::Enter);
+    h.press(calc::Key::Up);
+    h.press(calc::Key::Enter);
+    calc::EvalContext context{};
+    calc::eval_context_init(context);
+    const calc::EvalResult result = calc::evaluate_expression(calc::calc_debug_home_expression(), context);
+    check(result.ok && result.imag == 0 && std::fabs(result.value - calc::CalcReal(6)) < calc::CalcReal(.003),
+          "fixed-step derivative result remains available through Ans and history");
+}
+
+void test_extremum_entry(const std::filesystem::path& out_dir) {
+    for (bool maximum : {false, true}) {
+        Harness h;
+        h.init();
+        h.press(calc::Key::Math);
+        for (int i = 0; i < (maximum ? 6 : 5); ++i) h.press(calc::Key::Down);
+        save_screenshot(out_dir / (maximum ? "47_maximum_help" : "44_minimum_help"), h.render());
+        h.press(calc::Key::Enter);
+        if (maximum) { h.press(calc::Key::Digit7); h.press(calc::Key::Subtract); }
+        for (int factor = 0; factor < 2; ++factor) {
+            if (factor != 0) h.press(calc::Key::Multiply);
+            h.press(calc::Key::LParen);
+            h.press(calc::Key::X);
+            h.press(calc::Key::Subtract);
+            h.press(calc::Key::Digit2);
+            h.press(calc::Key::RParen);
+        }
+        if (!maximum) { h.press(calc::Key::Add); h.press(calc::Key::Digit7); }
+        h.press(calc::Key::Right);
+        h.press(calc::Key::X);
+        h.press(calc::Key::Right);
+        h.press(calc::Key::Digit0);
+        h.press(calc::Key::Right);
+        h.press(calc::Key::Digit4);
+        h.press(calc::Key::Comma);
+        h.press(calc::Key::Dot);
+        h.press(calc::Key::Digit0);
+        h.press(calc::Key::Digit0);
+        h.press(calc::Key::Digit1);
+        check(std::strcmp(calc::calc_debug_home_expression(), maximum ?
+                  "fMax(7-(X-2)*(X-2),X,0,4,.001)" : "fMin((X-2)*(X-2)+7,X,0,4,.001)") == 0,
+              "extremum optional tolerance fills through physical keys");
+        const Frame expression = h.render();
+        save_screenshot(out_dir / (maximum ? "48_maximum_arguments" : "45_minimum_arguments"), expression);
+        check(changed_pixels(expression, h.render_cursor_off()) >= 6,
+              "extremum tolerance cursor remains visible");
+        h.press(calc::Key::Enter);
+        check(calc::calc_debug_home_expression()[0] == '\0', "extremum UI expression evaluates");
+        save_screenshot(out_dir / (maximum ? "49_maximum_result" : "46_minimum_result"), h.render());
+        h.press(calc::Key::Ans);
+        h.press(calc::Key::Enter);
+        h.press(calc::Key::Up);
+        h.press(calc::Key::Enter);
+        calc::EvalContext context{};
+        calc::eval_context_init(context);
+        const calc::EvalResult result = calc::evaluate_expression(calc::calc_debug_home_expression(), context);
+        check(result.ok && result.imag == 0 && std::fabs(result.value - calc::CalcReal(2)) < calc::CalcReal(.002),
+              "extremum returns the reusable location, not the objective value");
+    }
+}
+
+void test_catalog(const std::filesystem::path& out_dir) {
+    Harness h;
+    h.init();
+    h.press(calc::Key::Second);
+    h.press(calc::Key::Digit0);
+    check(calc::calc_screen() == calc::Screen::MathMenu, "Second + 0 opens Catalog");
+    const Frame all = h.render();
+    save_screenshot(out_dir / "50_catalog_all", all);
+    check(calc::calc_millis_until_tick() == UINT32_MAX, "Catalog search has no idle redraw deadline");
+
+    // The physical alpha legends filter without ALPHA prefixes.
+    for (calc::Key key : {calc::Key::Log, calc::Key::Digit7, calc::Key::Multiply,
+                         calc::Key::Divide, calc::Key::Math, calc::Key::RParen})
+        h.press(key);
+    h.press(calc::Key::Down);  // normalpdf, after normalcdf
+    const Frame filtered = h.render();
+    save_screenshot(out_dir / "51_catalog_filtered", filtered);
+    check(changed_pixels(all, filtered) > 100, "Catalog filtering visibly updates the list");
+    h.press(calc::Key::Enter);
+    check(std::strcmp(calc::calc_debug_home_expression(), "normalpdf(,0,1)") == 0,
+          "Catalog pastes a shared distribution template");
+    h.press(calc::Key::Digit0);
+    const Frame expression = h.render();
+    save_screenshot(out_dir / "52_catalog_arguments", expression);
+    check(changed_pixels(expression, h.render_cursor_off()) >= 6, "Catalog insertion leaves a visible argument cursor");
+    h.press(calc::Key::Enter);
+    check(calc::calc_debug_home_expression()[0] == '\0', "Catalog distribution template evaluates");
+    save_screenshot(out_dir / "53_catalog_result", h.render());
+
+    h.press(calc::Key::Second);
+    h.press(calc::Key::Digit0);
+    h.press(calc::Key::LetterZ);
+    h.press(calc::Key::LetterZ);
+    h.press(calc::Key::Enter);
+    check(calc::calc_screen() == calc::Screen::MathMenu && calc::calc_debug_home_expression()[0] == '\0',
+          "empty Catalog results cannot paste an unrelated command");
+    save_screenshot(out_dir / "54_catalog_no_matches", h.render());
+    h.press(calc::Key::Clear);
+
+    char full[calc::kExpressionCapacity]{};
+    std::memset(full, '1', sizeof(full) - 1);
+    calc::calc_debug_set_home_expression(full, 47);
+    h.press(calc::Key::Second);
+    h.press(calc::Key::Digit0);
+    h.press(calc::Key::Enter);  // abs() cannot fit
+    check(calc::calc_screen() == calc::Screen::MathMenu && calc::calc_debug_home_cursor() == 47 &&
+          std::strcmp(calc::calc_debug_home_expression(), full) == 0,
+          "full editor rejects Catalog paste without damaging its cursor or draft");
+    save_screenshot(out_dir / "55_catalog_full_editor", h.render());
+    h.press(calc::Key::Clear);
+    check(calc::calc_screen() == calc::Screen::Home, "Catalog cancellation returns to the editor");
+}
+
+void test_e_variable_and_symbol(const std::filesystem::path& out_dir) {
+    Harness h;
+    h.init();
+    h.press(calc::Key::LetterE);
+    const Frame upper = h.render();
+    h.press(calc::Key::Clear);
+    h.press(calc::Key::ConstE);
+    const Frame lower = h.render();
+    check(changed_pixels(upper, lower) > 20, "variable E and Euler e have distinct large glyphs");
+    calc::calc_debug_set_home_expression("2^(E)", 4);
+    const Frame small_upper = h.render();
+    calc::calc_debug_set_home_expression("2^(e)", 4);
+    check(changed_pixels(small_upper, h.render()) > 10, "variable E and Euler e have distinct small glyphs");
+
+    h.press(calc::Key::Clear);
+    h.press(calc::Key::Digit5);
+    h.press(calc::Key::Store);
+    h.press(calc::Key::Alpha);
+    h.press(calc::Key::Sin);  // Physical letter E.
+    h.press(calc::Key::Enter);
+    h.press(calc::Key::LetterE);
+    h.press(calc::Key::Add);
+    h.press(calc::Key::ConstE);
+    check(std::strcmp(calc::calc_debug_home_expression(), "E+e") == 0,
+          "stored E and Euler e remain separate expression text");
+    h.press(calc::Key::Enter);
+    check(calc::calc_debug_home_expression()[0] == '\0', "stored E plus Euler constant evaluates");
+    save_screenshot(out_dir / "56_e_variable_history", h.render());
+
+    calc::calc_debug_set_home_expression("(E)/(e)+e^(E)", 11);
+    const Frame mixed = h.render();
+    save_screenshot(out_dir / "57_e_math_symbols", mixed);
+    check(changed_pixels(mixed, h.render_cursor_off()) >= 6, "E/e mixed-size cursor remains visible");
+    h.press(calc::Key::Clear);
+    h.press(calc::Key::Second);
+    h.press(calc::Key::Digit0);
+    h.press(calc::Key::LetterE);
+    h.press(calc::Key::Down);  // Euler e, after angle in the filtered list
+    save_screenshot(out_dir / "58_e_catalog_symbol", h.render());
+    h.press(calc::Key::Enter);
+    check(std::strcmp(calc::calc_debug_home_expression(), "e") == 0,
+          "Catalog e retains the constant spelling");
+    h.press(calc::Key::Clear);
+
+    h.press(calc::Key::Math);
+    h.press(calc::Key::Digit9);
+    h.press(calc::Key::LetterE);
+    h.press(calc::Key::Right);
+    h.press(calc::Key::LetterE);
+    h.press(calc::Key::Right);
+    h.press(calc::Key::Digit0);
+    h.press(calc::Key::Right);
+    h.press(calc::Key::Digit1);
+    check(std::strcmp(calc::calc_debug_home_expression(), "fnInt(E,E,0,1)") == 0,
+          "physical variable E fills integral body and sampling variable");
+    h.press(calc::Key::Enter);
+    save_screenshot(out_dir / "59_e_scoped_integral", h.render());
+    h.press(calc::Key::Ans);
+    h.press(calc::Key::Enter);
+    h.press(calc::Key::Up);
+    h.press(calc::Key::Enter);
+    calc::EvalContext context{};
+    calc::eval_context_init(context);
+    const calc::EvalResult result = calc::evaluate_expression(calc::calc_debug_home_expression(), context);
+    check(result.ok && result.imag == 0 && std::fabs(result.value - calc::CalcReal(.5)) < calc::CalcReal(1e-5),
+          "integral samples local E instead of Euler's constant or stored E");
+}
+
+void test_hyperbolic_entry(const std::filesystem::path& out_dir) {
+    Harness h;
+    struct Case { const char* name; calc::Key first; calc::Key second; double expected; };
+    const Case cases[] = {
+        {"sinh", calc::Key::Digit1, calc::Key::None, 1.1752011936438014569},
+        {"cosh", calc::Key::Digit1, calc::Key::None, 1.5430806348152437785},
+        {"tanh", calc::Key::Digit1, calc::Key::None, .7615941559557648881},
+        {"asinh", calc::Key::Digit1, calc::Key::None, .8813735870195430252},
+        {"acosh", calc::Key::Digit2, calc::Key::None, 1.3169578969248167086},
+        {"atanh", calc::Key::Dot, calc::Key::Digit5, .5493061443340548457},
+    };
+    for (const Case& item : cases) {
+        h.init();
+        h.press(calc::Key::Second);
+        h.press(calc::Key::Digit0);
+        for (const char* p = item.name; *p; ++p)
+            h.press(static_cast<calc::Key>(static_cast<int>(calc::Key::LetterA) + *p - 'a'));
+        if (item.name[0] != 'a') h.press(calc::Key::Down);  // inverse sorts first
+        if (std::strcmp(item.name, "sinh") == 0)
+            save_screenshot(out_dir / "60_hyperbolic_search", h.render());
+        if (std::strcmp(item.name, "atanh") == 0)
+            save_screenshot(out_dir / "61_hyperbolic_domain_help", h.render());
+        h.press(calc::Key::Enter);
+        char expected[16]{};
+        std::snprintf(expected, sizeof(expected), "%s()", item.name);
+        check(std::strcmp(calc::calc_debug_home_expression(), expected) == 0,
+              "hyperbolic Catalog selection inserts its unary template");
+        const int argument = static_cast<int>(std::strlen(item.name)) + 1;
+        check(calc::calc_debug_home_cursor() == argument, "hyperbolic cursor starts in the argument");
+        h.press(calc::Key::Left);
+        check(calc::calc_debug_home_cursor() == 0, "Left crosses the complete hyperbolic prefix");
+        h.press(calc::Key::Right);
+        check(calc::calc_debug_home_cursor() == argument, "Right returns to the hyperbolic argument");
+        h.press(item.first);
+        if (item.second != calc::Key::None) h.press(item.second);
+        const Frame entry = h.render();
+        check(changed_pixels(entry, h.render_cursor_off()) >= 6, "hyperbolic argument cursor is visible");
+        h.press(calc::Key::Enter);
+        check(calc::calc_debug_home_expression()[0] == '\0', "hyperbolic template evaluates");
+        if (std::strcmp(item.name, "atanh") == 0)
+            save_screenshot(out_dir / "63_hyperbolic_history", h.render());
+        h.press(calc::Key::Ans);
+        h.press(calc::Key::Enter);
+        h.press(calc::Key::Up);
+        h.press(calc::Key::Enter);
+        calc::EvalContext context{};
+        calc::eval_context_init(context);
+        const calc::EvalResult answer = calc::evaluate_expression(calc::calc_debug_home_expression(), context);
+        check(answer.ok && answer.imag == 0 &&
+              std::fabs(answer.value - calc::CalcReal(item.expected)) < calc::CalcReal(1e-5),
+              "hyperbolic result remains reusable through Ans and history");
+    }
+    h.init();
+    calc::calc_debug_set_home_expression("asinh((1)/(2))+cosh(1)^(2)", 8);
+    const Frame nested = h.render();
+    save_screenshot(out_dir / "62_hyperbolic_mathprint", nested);
+    check(changed_pixels(nested, h.render_cursor_off()) >= 6,
+          "hyperbolic expression keeps a visible cursor in a fraction");
+}
+
+void test_font_and_constants(const std::filesystem::path& out_dir) {
+    Harness h;
+    h.init();
+    calc::Display& display = h.platform.display;
+    calc::clear(display, kWhite);
+    calc::draw_text(display, 4, 4, "Calculator font / 111 characters", 0x0000, kWhite);
+    calc::draw_text_scaled(display, 4, 24, "ABCDEFGHIJKLMNOPQRSTUVWXYZ", 2, 0x0000, kWhite);
+    calc::draw_text_scaled(display, 4, 44, "abcdefghijklmnopqrstuvwxyz", 2, 0x0000, kWhite);
+    calc::draw_text_scaled(display, 4, 66, "0123456789 + - * / =", 2, 0x0000, kWhite);
+    calc::draw_text_scaled(display, 4, 88, u8"i \U0001d456  e \U0001d452  pi \u03c0", 2, 0x0000, kWhite);
+    calc::draw_text(display, 4, 116, "Aa Bb Dd Ee Gg Hh Ii Jj Ll Qq Rr Tt", 0x0000, kWhite);
+    calc::draw_text(display, 4, 132, "sinh cosh tanh asinh acosh atanh", 0x0000, kWhite);
+    calc::draw_text(display, 4, 148, "piecewise normalcdf invNorm fnInt", 0x0000, kWhite);
+    calc::draw_text(display, 4, 164, "graph frequency upper lower exponent", 0x0000, kWhite);
+    calc::draw_text(display, 4, 188, u8"\u00b1 \u2264 \u2265 \u2260 \u00b7 \u00d7 \u00f7 \u00b0 \u221a \u2190 \u2192 \u2191 \u2193", 0x0000, kWhite);
+    calc::draw_text(display, 4, 210, "1 I l i 0 O o | ! / \\ [ ] { } ~", 0x0000, kWhite);
+    save_screenshot(out_dir / "64_font_specimen", Frame(h.pixels.begin(), h.pixels.end()));
+
+    check(calc::measure_text_width(u8"\u03c0\U0001d456\U0001d452", 2) == 36 &&
+          calc::measure_text_width(u8"\u03c0\U0001d456\U0001d452") == 24,
+          "Unicode math symbols each occupy one character cell at both font sizes");
+    calc::LayoutDebugInfo info{};
+    check(calc::calc_debug_layout_expression("pi", info) && info.width == 12,
+          "ASCII pi source renders as one large mathematical glyph");
+    h.init();
+    const char* expression = "(pi)/(2)+e^(i*pi)";
+    calc::calc_debug_set_home_expression(expression, int(std::strlen(expression)) - 1);
+    const Frame nested = h.render();
+    save_screenshot(out_dir / "65_font_nested_constants", nested);
+    check(std::strcmp(calc::calc_debug_home_expression(), expression) == 0,
+          "mathematical symbol rendering preserves reusable ASCII expression source");
+    check(changed_pixels(nested, h.render_cursor_off()) >= 6,
+          "new small mathematical symbols keep the superscript cursor visible");
+    h.init();
+    h.press(calc::Key::Pi);
+    h.press(calc::Key::Multiply);
+    h.press(calc::Key::ConstE);
+    h.press(calc::Key::Add);
+    h.press(calc::Key::Imaginary);
+    check(std::strcmp(calc::calc_debug_home_expression(), "pi*e+i") == 0,
+          "symbol keys retain their existing expression grammar");
+    h.press(calc::Key::Enter);
+    save_screenshot(out_dir / "66_font_constants_history", h.render());
+    check(calc::calc_debug_home_expression()[0] == '\0',
+          "mathematical constants evaluate and remain legible in history");
+}
+
 }  // namespace
 
 int main() {
@@ -488,6 +996,16 @@ int main() {
     test_exponent_editing_sequences(out_dir);
     test_cursor_blink_and_scroll(out_dir);
     test_tall_history_and_nested_input(out_dir);
+    test_distribution_menu(out_dir);
+    test_solver_result_status(out_dir);
+    test_piecewise_and_test_menu(out_dir);
+    test_integral_entry(out_dir);
+    test_derivative_entry(out_dir);
+    test_extremum_entry(out_dir);
+    test_catalog(out_dir);
+    test_e_variable_and_symbol(out_dir);
+    test_hyperbolic_entry(out_dir);
+    test_font_and_constants(out_dir);
 
     if (g_failures != 0) {
         std::printf("%d visual verification failure(s)\n", g_failures);
